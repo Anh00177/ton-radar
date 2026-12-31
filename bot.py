@@ -17,10 +17,14 @@ WHALE_USD = 500_000
 TVL_MOVE, DEXVOL_MOVE = 10, 50          # DeFi, % in 1 day
 GIFT_MOVE, GIFT_MIN_LOTS = 15, 20
 MAX_PER_RUN, MAX_PER_DAY = 10, 40
-NEWS_CHANNELS = {"toncoin": False, "tonblockchain": False,   # False = every post
-                 "durov": True, "telegram": True,            # True = only TON related
-                 "binance_announcements": True}
-NEWS_WORDS = r"\b(TON|Toncoin|Gram|GRAM|Stars|gifts?|wallet|crypto|blockchain)\b"
+NFT_MOVE, NFT_MAX = 15, 20              # NFT floor % in 1 day, collections checked
+# TON projects come first. False = every post, True = only TON related
+NEWS_CHANNELS = {"toncoin": False, "tonblockchain": False,
+                 "dedust": False, "stonfidex": False, "getgems": False, "tonfish_tg": False,
+                 "durov": True, "telegram": True, "binance_announcements": True}
+PROJECTS = {"toncoin": "Gram / TON", "tonblockchain": "TON Blockchain", "dedust": "DeDust",
+            "stonfidex": "STON.fi", "getgems": "Getgems", "tonfish_tg": "TON FISH"}
+NEWS_WORDS = r"\b(TON|Toncoin|Gram|GRAM|Stars|gifts?|stickers?|NFTs?|wallet|crypto|blockchain)\b"
 LISTING_WORDS = r"\b(TON|Toncoin|GRAM|Gram|DOGS|CATI|HMSTR|Notcoin)\b"
 STATE = "state.json"
 # ===================================================================
@@ -28,7 +32,11 @@ STATE = "state.json"
 CG = "https://api.coingecko.com/api/v3"
 GT = "https://api.geckoterminal.com/api/v2/networks/ton"
 TC = "https://toncenter.com/api/v3"
-FOOT = "Not financial advice"
+VIA = {"cg": ("CoinGecko", "https://www.coingecko.com"),
+       "gt": ("GeckoTerminal", "https://www.geckoterminal.com"),
+       "tc": ("TON Center", "https://toncenter.com"),
+       "dl": ("DefiLlama", "https://defillama.com"),
+       "gf": ("Baltic Assets (CC BY 4.0)", "https://balticassets.eu")}
 now = time.time()
 posted = 0
 state = {}
@@ -72,11 +80,42 @@ def tg(method, fields, photo=None):
         # never print the URL: it contains the token
         raise RuntimeError(f"Telegram refused: {e.read().decode()}") from None
 
-def send(text, chat=None, photo=None, **extra):
-    fields = {"chat_id": chat or os.environ["CHANNEL"], **extra}
+def esc(value):
+    return html.escape(str(value), quote=False)
+
+def via(key):
+    name, url = VIA[key]
+    return f'<i>via <a href="{url}">{name}</a></i>'
+
+def message(title, *lines, source=None):
+    """One clean layout for every post."""
+    text = "\n".join([f"<b>{title}</b>", *[l for l in lines if l]])
+    return text + ("\n\n" + via(source) if source else "")
+
+def keyboard(buttons):
+    return {"inline_keyboard": [[{"text": label, "url": url} for label, url in buttons]]}
+
+def send(text, chat=None, photo=None, buttons=None, **extra):
+    fields = {"chat_id": chat or os.environ["CHANNEL"], "parse_mode": "HTML", **extra}
+    if buttons:
+        fields["reply_markup"] = json.dumps(keyboard(buttons))
     if photo:
         return tg("sendPhoto", {**fields, "caption": text}, photo)
     return tg("sendMessage", {**fields, "text": text, "disable_web_page_preview": "true"})
+
+def mood(change):
+    size = abs(change)
+    if change > 0:
+        return "🤯🚀" if size >= 20 else "🚀" if size >= 10 else "🟢"
+    return "😱📉" if size >= 20 else "📉" if size >= 10 else "🔴"
+
+def news_mood(text):
+    for emoji, words in (("⚠️", r"scam|hack|exploit|outage|phishing|warning|halt"),
+                         ("🪂", r"airdrop"),
+                         ("🎉", r"launch|partner|list(s|ed|ing)?\b|introduc|now live")):
+        if re.search(words, text, re.I):
+            return emoji
+    return "📢"
 
 def card(title, name, big, small, up=True):
     """Picture for an alert. Returns None if pictures are not available."""
@@ -104,7 +143,7 @@ def card(title, name, big, small, up=True):
         print("No picture:", e)
         return None
 
-def post(text, photo=None):
+def post(text, photo=None, buttons=None):
     """Post an automatic alert, within the limits."""
     global posted
     today = f"{datetime.now(timezone.utc):%Y-%m-%d}"
@@ -112,13 +151,13 @@ def post(text, photo=None):
         state["day"], state["day_count"] = today, 0
     if posted >= MAX_PER_RUN or state["day_count"] >= MAX_PER_DAY:
         return False
-    send(text, photo=photo)
+    send(text, photo=photo, buttons=buttons)
     posted += 1
     state["day_count"] += 1
     time.sleep(3)
     return True
 
-def draft(text):
+def draft(text, links=None):
     """Send you a private draft with Approve / Reject buttons."""
     if not OWNER:
         return False
@@ -127,8 +166,10 @@ def draft(text):
     state["draft_no"] = int(number)
     buttons = {"inline_keyboard": [[{"text": "✅ Approve", "callback_data": "ok:" + number},
                                     {"text": "❌ Reject", "callback_data": "no:" + number}]]}
+    if links:
+        buttons["inline_keyboard"] += keyboard(links)["inline_keyboard"]
     send(text, chat=OWNER, reply_markup=json.dumps(buttons))
-    pending[number] = text
+    pending[number] = {"text": text, "links": links}
     for old in list(pending)[:-50]:
         del pending[old]
     time.sleep(1)
@@ -146,9 +187,11 @@ def approvals():
         if not click or str(click["from"]["id"]) != OWNER:
             continue
         action, number = click["data"].split(":")
-        text = state.get("pending", {}).pop(number, None)
-        if text and action == "ok":
-            send(text)
+        item = state.get("pending", {}).pop(number, None)
+        if item and action == "ok":
+            if isinstance(item, str):               # draft made by the older version
+                item = {"text": esc(item), "links": None}
+            send(item["text"], buttons=item["links"])
         for method, fields in (
             ("answerCallbackQuery", {"callback_query_id": click["id"]}),
             ("editMessageReplyMarkup", {"chat_id": click["message"]["chat"]["id"],
@@ -192,8 +235,9 @@ def is_tracked(c, track, first_run):
         if not info["on"] and today not in info["days"]:
             info["days"] = (info["days"] + [today])[-ADD_DAYS:]
             if len(info["days"]) >= ADD_DAYS and post(
-                    f"🆕 Now tracking: {c['name']} ${c['symbol'].upper()}\n"
-                    f"https://www.coingecko.com/en/coins/{cid}\n⚠️ Higher risk · {FOOT}"):
+                    message(f"🆕 Now tracking ${esc(c['symbol'].upper())}", esc(c['name']),
+                            "⚠️ Higher risk", source="cg"),
+                    buttons=[("📈 Chart", f"https://www.coingecko.com/en/coins/{cid}")]):
                 info["on"] = True
     elif info and now - info["last"] > DROP_DAYS * 86400:
         del track[cid]
@@ -209,31 +253,32 @@ def coins():
         if not is_tracked(c, track, first_run):
             continue
         cid, name, sym, price = c["id"], c["name"], c["symbol"].upper(), c["current_price"]
-        link = f"Verify: https://www.coingecko.com/en/coins/{cid}\nData: CoinGecko · {FOOT}"
+        chart = [("📈 Chart", f"https://www.coingecko.com/en/coins/{cid}")]
         if cid == "the-open-network":
             state["gram_price"] = price
-            round_levels(price, link)
+            round_levels(price, chart)
         # new all-time high in the last hour
         when = c.get("ath_date")
         if when and now - datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp() < 3600:
             if now - ath_sent.get(cid, 0) > 86400 and post(
-                    f"🏆 NEW ALL-TIME HIGH: {name} ${sym}\nPrice: ${money(c['ath'])}\n\n{link}"):
+                    message(f"🏆 ${esc(sym)} new all-time high", f"{esc(name)} · ${money(c['ath'])}",
+                            source="cg"), buttons=chart):
                 ath_sent[cid] = now
         change = c.get("price_change_percentage_1h_in_currency")
         if change is None or abs(change) < MOVE_1H or now - sent.get(cid, 0) < 3600:
             continue
         up = change > 0
-        text = (f"{'🟢' if up else '🔴'} JUST IN: {name} ${sym} {'up' if up else 'down'} "
-                f"{abs(change):.1f}% in 1 hour\nPrice: ${money(price)}\n\n{link}")
+        text = message(f"{mood(change)} ${esc(sym)} {change:+.1f}% · 1h",
+                       f"{esc(name)} · ${money(price)}", source="cg")
         if abs(change) >= SUSPECT_MOVE:
-            ok = draft("⚠️ Very big move, please check before posting\n\n" + text)
+            ok = draft("⚠️ Very big move, please check before posting\n\n" + text, chart)
         else:
             ok = post(text, card("MOVE IN 1 HOUR", f"{name} ${sym}", f"{change:+.1f}%",
-                                 f"Price ${money(price)}", up))
+                                 f"Price ${money(price)}", up), chart)
         if ok:
             sent[cid] = now
 
-def round_levels(price, link):
+def round_levels(price, chart):
     level = int(price / GRAM_STEP)
     old = state.get("gram_level")
     state["gram_level"] = level
@@ -241,8 +286,8 @@ def round_levels(price, link):
         return
     up = level > old
     mark = (level if up else level + 1) * GRAM_STEP
-    if post(f"💎 Gram {'breaks above' if up else 'falls below'} ${mark:.2f}\n"
-            f"Price: ${money(price)}\n\n{link}"):
+    if post(message(f"{'💎🚀' if up else '💎📉'} Gram {'breaks above' if up else 'falls below'} ${mark:.2f}",
+                    f"Now ${money(price)}", source="cg"), buttons=chart):
         state["level_time"] = now
 
 # ---------------- DEX ----------------
@@ -286,14 +331,17 @@ def dex():
         trades = number(a, "transactions", "h24", "buys") + number(a, "transactions", "h24", "sells")
         created = a.get("pool_created_at")
         age = now - datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp() if created else 0
-        verify = f"Verify: https://www.geckoterminal.com/ton/pools/{address}\nData: GeckoTerminal · {FOOT}"
+        base_id = p["relationships"]["base_token"]["data"]["id"]
+        symbol = esc(name.split(" / ")[0])
+        links = [("📈 Chart", f"https://www.geckoterminal.com/ton/pools/{address}"),
+                 ("🔍 Token", f"https://tonviewer.com/{base_id.split('_', 1)[-1]}")]
         liq_now[address] = liq
 
         # liquidity removed
         old = seen.get(address, 0)
         if old >= LIQ_MIN and liq <= old * (1 - LIQ_DROP):
-            post(f"💧 LIQUIDITY REMOVED: {name}\nPool: ${old:,.0f} → ${liq:,.0f}\n"
-                 f"⚠️ Possible scam sign, check before trading\n\n{verify}")
+            post(message(f"💧🚨 ${symbol} liquidity removed", f"Pool ${old:,.0f} → ${liq:,.0f}",
+                         "⚠️ Possible scam sign", source="gt"), buttons=links)
 
         if liq < DEX_LIQ or age < DEX_AGE_DAYS * 86400 or trades < DEX_TRADES:
             continue
@@ -303,7 +351,8 @@ def dex():
         key = "vol:" + token
         if (hour >= SPIKE_MIN and hour >= SPIKE_TIMES * volume / 24
                 and now - sent.get(key, {}).get("time", 0) > 6 * 3600):
-            if post(f"📊 VOLUME SPIKE: {name}\n${hour:,.0f} traded in the last hour\n\n{verify}"):
+            if post(message(f"📊🔥 ${symbol} volume spike", f"${hour:,.0f} traded in 1 hour",
+                            source="gt"), buttons=links):
                 sent[key] = {"time": now}
 
         # 2x / 3x / 5x
@@ -315,10 +364,12 @@ def dex():
             print("Sources disagree, skipped:", name, change, other)
             continue
         warning = "⚠️ Tiny pool, very high risk" if liq < TINY_POOL else "⚠️ High risk"
-        single = "\n(one source only)" if other is None else ""
-        if post(f"{level[1]} DEX SPIKE: {name} +{change:.0f}% in 24h\n"
-                f"Volume: ${volume:,.0f} · Liquidity: ${liq:,.0f}{single}\n{warning}\n\n{verify}",
-                card("DEX SPIKE IN 24 HOURS", name, f"+{change:.0f}%", warning.replace("⚠️ ", ""))):
+        single = "One data source only" if other is None else ""
+        if post(message(f"{level[1]} ${symbol} +{change:.0f}% · 24h",
+                        f"Volume ${volume:,.0f} · Liquidity ${liq:,.0f}", warning, single,
+                        source="gt"),
+                card("DEX SPIKE IN 24 HOURS", name, f"+{change:.0f}%", warning.replace("⚠️ ", "")),
+                links):
             sent[token] = {"level": level[0], "time": now}
     state["liq"] = liq_now
 
@@ -360,9 +411,9 @@ def whales():
     for gram, m in sorted(found.values(), key=lambda x: -x[0])[:3]:
         raw = m.get("in_msg_tx_hash") or m.get("out_msg_tx_hash") or ""
         tx = base64.b64decode(raw).hex()
-        if post(f"🐋 WHALE: {gram:,.0f} $GRAM (${gram * price:,.0f})\n"
-                f"From {who(m.get('source'))} to {who(m.get('destination'))}\n\n"
-                f"Verify: https://tonviewer.com/transaction/{tx}\nData: TON Center · {FOOT}"):
+        if post(message(f"🐋 {gram:,.0f} GRAM · ${gram * price:,.0f}",
+                        f"{esc(who(m.get('source')))} → {esc(who(m.get('destination')))}", source="tc"),
+                buttons=[("🔍 View transaction", f"https://tonviewer.com/transaction/{tx}")]):
             done.append(m["hash"])
     state["whale_time"], state["whale_ids"] = int(now) - 60, done[-200:]
 
@@ -406,8 +457,9 @@ def news():
                 if only_matching and not listing and not re.search(NEWS_WORDS, plain):
                     continue
                 headline = plain.split("\n")[0][:200]
-                head = "🏦 LISTING" if listing else "📢 NEWS"
-                draft(f"{head}: {headline}\n\nSource: https://t.me/{channel}/{n}")
+                head = "🏦🎉 Listing" if listing else f"{news_mood(plain)} {PROJECTS.get(channel, 'News')}"
+                draft(message(head, esc(headline)),
+                      [("📰 Read source", f"https://t.me/{channel}/{n}")])
         last[channel] = max(newest, last.get(channel, 0))
     if errors:
         raise RuntimeError("; ".join(errors))
@@ -419,14 +471,16 @@ def defi():
     tvl = get("https://api.llama.fi/v2/historicalChainTvl/ton")
     change = (tvl[-1]["tvl"] / tvl[-2]["tvl"] - 1) * 100
     if abs(change) >= TVL_MOVE:
-        post(f"🏦 TON DeFi: money locked {change:+.0f}% in 1 day, now ${tvl[-1]['tvl']:,.0f}\n\n"
-             f"Data: DefiLlama · {FOOT}")
+        post(message(f"{mood(change)} TON DeFi locked value {change:+.0f}% · 1d",
+                     f"Now ${tvl[-1]['tvl']:,.0f}", source="dl"),
+             buttons=[("📊 Details", "https://defillama.com/chain/ton")])
     volume = get("https://api.llama.fi/overview/dexs/ton?excludeTotalDataChart=true"
                  "&excludeTotalDataChartBreakdown=true")
     change = volume.get("change_1d")
     if change is not None and abs(change) >= DEXVOL_MOVE:
-        post(f"🔄 TON DEX volume {change:+.0f}% in 1 day: ${volume['total24h']:,.0f}\n\n"
-             f"Data: DefiLlama · {FOOT}")
+        post(message(f"{mood(change)} TON DEX volume {change:+.0f}% · 1d",
+                     f"${volume['total24h']:,.0f} traded", source="dl"),
+             buttons=[("📊 Details", "https://defillama.com/chain/ton")])
     state["defi_time"] = now
 
 def gifts():
@@ -448,11 +502,43 @@ def gifts():
         old, new = float(before["floor_gram"] or 0), float(r["floor_gram"] or 0)
         if old and abs(new / old - 1) * 100 >= GIFT_MOVE:
             moves.append(((new / old - 1) * 100, name, old, new))
-    for change, name, old, new in sorted(moves, key=lambda m: -abs(m[0]))[:3]:
-        post(f"🎁 GIFT FLOOR {'UP' if change > 0 else 'DOWN'}: {name} {change:+.0f}%\n"
-             f"{old:g} → {new:g} GRAM ({days[1]})\n\n"
-             f"Data: Telegram gifts floor prices, Baltic Assets (balticassets.eu), CC BY 4.0 · {FOOT}")
+    top = sorted(moves, key=lambda m: -abs(m[0]))[:5]
+    if top:
+        rows_ = [f'{mood(c)} <a href="https://fragment.com/gifts/{esc(n)}">{esc(n)}</a> '
+                 f'<b>{c:+.0f}%</b> · {o:g} → {w:g} GRAM' for c, n, o, w in top]
+        post(message("🎁 Gift floor movers · 1d", *rows_, source="gf"))
     state["gift_day"] = days[1]
+
+def nfts():
+    """NFT collection floors from CoinGecko, once a day."""
+    if now - state.get("nft_time", 0) < 86400:
+        return
+    ids = [c["id"] for c in cg("/nfts/list", per_page=250, page=1)
+           if c.get("asset_platform_id") == "the-open-network"]
+    page = 2
+    while not ids and page <= 20:
+        time.sleep(3)
+        batch = cg("/nfts/list", per_page=250, page=page)
+        ids = [c["id"] for c in batch if c.get("asset_platform_id") == "the-open-network"]
+        if len(batch) < 250:
+            break
+        page += 1
+    state["nft_time"] = now
+    if not ids:
+        return "no TON collections found on CoinGecko"
+    moves = []
+    for nft_id in ids[:NFT_MAX]:
+        time.sleep(3)
+        d = cg(f"/nfts/{nft_id}")
+        change = d.get("floor_price_in_native_currency_24h_percentage_change")
+        floor = (d.get("floor_price") or {}).get("native_currency")
+        if change is not None and floor and abs(change) >= NFT_MOVE:
+            moves.append((change, d["name"], floor))
+    top = sorted(moves, key=lambda m: -abs(m[0]))[:5]
+    if top:
+        rows_ = [f"{mood(c)} {esc(n)} <b>{c:+.0f}%</b> · floor {f:g} GRAM" for c, n, f in top]
+        post(message("🖼 NFT floor movers · 1d", *rows_, source="cg"))
+    return f"{len(ids[:NFT_MAX])} TON collections checked"
 
 # ---------------- Main ----------------
 def save():
@@ -465,13 +551,13 @@ def main():
             state.update(json.load(f))
     test = os.environ.get("TEST") == "true"
     report, failed = [], []
-    for job in (approvals, coins, dex, whales, network, news, defi, gifts):
+    for job in (approvals, coins, dex, whales, network, news, defi, gifts, nfts):
         try:
-            job()
-            report.append(f"✅ {job.__name__}")
+            note_ = job()
+            report.append(f"✅ {job.__name__}" + (f" ({note_})" if note_ else ""))
         except Exception as e:
             print(f"{job.__name__} failed: {e}")
-            report.append(f"❌ {job.__name__}: {str(e)[:150]}")
+            report.append(f"❌ {job.__name__}: {esc(str(e)[:150])}")
             failed.append(job.__name__)
         save()
     print("\n".join(report))
