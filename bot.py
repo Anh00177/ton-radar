@@ -81,7 +81,7 @@ def coin_alerts(state):
         head = "🟢 JUST IN" if change > 0 else "🔴 JUST IN"
         word = "up" if change > 0 else "down"
         if post(f"{head}: {name} ${c['symbol'].upper()} {word} {abs(change):.1f}% in 1 hour\n"
-                f"Price: ${price:.8g}\n\n"
+                                f"Price: ${f'{price:.10f}'.rstrip('0').rstrip('.')}\n\n"
                 f"Verify: https://www.coingecko.com/en/coins/{cid}\n"
                 f"Data: CoinGecko · Not financial advice"):
             sent[cid] = now
