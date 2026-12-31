@@ -1,4 +1,4 @@
-import csv, html, io, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, csv, html, io, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
 # ================= SETTINGS (you can change these) =================
@@ -322,71 +322,48 @@ def dex():
             sent[token] = {"level": level[0], "time": now}
     state["liq"] = liq_now
 
-# ---------------- Whales and staking ----------------
+# ---------------- Whales ----------------
 def whales():
     price = state.get("gram_price")
     if not price:
         return
     start = int(max(state.get("whale_time", now - 900), now - 1800))
     done = state.get("whale_ids", [])
-    found = []
-
-    def ask(kind, limit, offset):
-        query = urllib.parse.urlencode({"action_type": kind, "start_utime": start,
-                                        "limit": limit, "offset": offset})
+    found, book = {}, {}
+    limit = 500
+    for page in range(20):                 # newest transfers first
+        query = urllib.parse.urlencode({"start_utime": start, "exclude_externals": "true",
+                                        "limit": limit, "offset": page * limit, "sort": "desc"})
         try:
-            return get(f"{TC}/actions?{query}", {"X-API-Key": os.environ["TONCENTER_KEY"]})
+            data = get(f"{TC}/messages?{query}", {"X-API-Key": os.environ["TONCENTER_KEY"]})
         except urllib.error.HTTPError as e:
-            raise RuntimeError(f"TON Center {e.code}: {e.read().decode()[:120]}") from None
-
-    def collect(data):
-        for a in data.get("actions", []):
-            d = a.get("details") or {}
-            gram = int(d.get("value") or d.get("amount") or 0) / 1e9
-            if a.get("success") and gram * price >= WHALE_USD and a["action_id"] not in done:
-                found.append((gram, a, d, data.get("address_book", {})))
-
-    for page in range(30):                 # newest transfers first
-        try:
-            data = ask("ton_transfer", 200, page * 200)
-        except RuntimeError:
             if page == 0:
-                raise
+                raise RuntimeError(f"TON Center {e.code}: {e.read().decode()[:120]}") from None
             break
-        collect(data)
-        if len(data.get("actions", [])) < 200:
+        book.update(data.get("address_book", {}))
+        for m in data.get("messages", []):
+            gram = int(m.get("value") or 0) / 1e9
+            if (gram * price >= WHALE_USD and not m.get("bounced") and m["hash"] not in done
+                    and m.get("source") != m.get("destination")):
+                found[m["hash"]] = (gram, m)
+        if len(data.get("messages", [])) < limit:
             break
         time.sleep(1.2)
     else:
         print("Busy chain: only the newest transfers were checked")
-    for kind in ("stake_deposit", "stake_withdrawal"):
-        time.sleep(1.2)
-        try:
-            collect(ask(kind, 100, 0))
-        except RuntimeError as e:
-            print(e)
 
-    def who(address, book):
+    def who(address):
         info = book.get(address) or {}
         friendly = info.get("user_friendly") or address or "?"
         return info.get("domain") or f"{friendly[:6]}…{friendly[-4:]}"
 
-    for gram, a, d, book in sorted(found, key=lambda x: -x[0])[:3]:
-        if a["action_id"] in done:
-            continue
-        usd = gram * price
-        if a["type"] == "ton_transfer":
-            if d.get("source") == d.get("destination"):
-                continue
-            head = "🐋 WHALE"
-            line = f"From {who(d.get('source'), book)} to {who(d.get('destination'), book)}"
-        else:
-            head = "🔒 STAKED" if a["type"] == "stake_deposit" else "🔓 UNSTAKED"
-            line = f"Pool {who(d.get('pool'), book)}"
-        tx = urllib.parse.quote(a.get("trace_id", ""), safe="")
-        if post(f"{head}: {gram:,.0f} $GRAM (${usd:,.0f})\n{line}\n\n"
+    for gram, m in sorted(found.values(), key=lambda x: -x[0])[:3]:
+        raw = m.get("in_msg_tx_hash") or m.get("out_msg_tx_hash") or ""
+        tx = base64.b64decode(raw).hex()
+        if post(f"🐋 WHALE: {gram:,.0f} $GRAM (${gram * price:,.0f})\n"
+                f"From {who(m.get('source'))} to {who(m.get('destination'))}\n\n"
                 f"Verify: https://tonviewer.com/transaction/{tx}\nData: TON Center · {FOOT}"):
-            done.append(a["action_id"])
+            done.append(m["hash"])
     state["whale_time"], state["whale_ids"] = int(now) - 60, done[-200:]
 
 def network():
