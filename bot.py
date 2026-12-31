@@ -40,10 +40,10 @@ def fetch(url, headers=None):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return r.read()
-        except Exception:
+        except Exception as e:
             if attempt == 3:
                 raise
-            time.sleep(10 * attempt)
+            time.sleep(60 if getattr(e, "code", None) == 429 else 10 * attempt)
 
 def get(url, headers=None):
     return json.loads(fetch(url, headers))
@@ -259,13 +259,19 @@ def second_check(address):
         return None
 
 def dex():
-    urls = [f"{GT}/pools?page={p}&sort=h24_volume_usd_desc" for p in range(1, 6)]
+    urls = [f"{GT}/pools?page={p}&sort=h24_volume_usd_desc" for p in range(1, 4)]
     urls += [f"{GT}/trending_pools", f"{GT}/new_pools"]
     pools = {}
-    for url in urls:
-        for p in get(url)["data"]:
-            pools[p["attributes"]["address"]] = p
-        time.sleep(4)
+    for i, url in enumerate(urls):
+        if i:
+            time.sleep(12)        # the free service allows only a few calls a minute
+        try:
+            for p in get(url)["data"]:
+                pools[p["attributes"]["address"]] = p
+        except Exception as e:
+            print("DEX page skipped:", e)
+    if not pools:
+        raise RuntimeError("GeckoTerminal gave no data")
     sent = state.setdefault("dex", {})
     for k in [k for k, v in sent.items() if now - v["time"] > 86400]:
         del sent[k]
@@ -323,25 +329,42 @@ def whales():
         return
     start = int(max(state.get("whale_time", now - 900), now - 1800))
     done = state.get("whale_ids", [])
-    found, newest = [], start
-    for page in range(40):
-        query = urllib.parse.urlencode(
-            [("action_type", "ton_transfer"), ("action_type", "stake_deposit"),
-             ("action_type", "stake_withdrawal"), ("start_utime", start),
-             ("sort", "asc"), ("limit", 1000), ("offset", page * 1000)])
-        data = get(f"{TC}/actions?{query}", {"X-API-Key": os.environ["TONCENTER_KEY"]})
-        book = data.get("address_book", {})
+    found = []
+
+    def ask(kind, limit, offset):
+        query = urllib.parse.urlencode({"action_type": kind, "start_utime": start,
+                                        "limit": limit, "offset": offset})
+        try:
+            return get(f"{TC}/actions?{query}", {"X-API-Key": os.environ["TONCENTER_KEY"]})
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"TON Center {e.code}: {e.read().decode()[:120]}") from None
+
+    def collect(data):
         for a in data.get("actions", []):
-            newest = max(newest, int(a.get("trace_end_utime") or 0))
             d = a.get("details") or {}
             gram = int(d.get("value") or d.get("amount") or 0) / 1e9
             if a.get("success") and gram * price >= WHALE_USD and a["action_id"] not in done:
-                found.append((gram, a, d, book))
-        if len(data.get("actions", [])) < 1000:
+                found.append((gram, a, d, data.get("address_book", {})))
+
+    for page in range(30):                 # newest transfers first
+        try:
+            data = ask("ton_transfer", 200, page * 200)
+        except RuntimeError:
+            if page == 0:
+                raise
+            break
+        collect(data)
+        if len(data.get("actions", [])) < 200:
             break
         time.sleep(1.2)
     else:
-        print("Too many transfers: some were not checked")
+        print("Busy chain: only the newest transfers were checked")
+    for kind in ("stake_deposit", "stake_withdrawal"):
+        time.sleep(1.2)
+        try:
+            collect(ask(kind, 100, 0))
+        except RuntimeError as e:
+            print(e)
 
     def who(address, book):
         info = book.get(address) or {}
@@ -349,6 +372,8 @@ def whales():
         return info.get("domain") or f"{friendly[:6]}…{friendly[-4:]}"
 
     for gram, a, d, book in sorted(found, key=lambda x: -x[0])[:3]:
+        if a["action_id"] in done:
+            continue
         usd = gram * price
         if a["type"] == "ton_transfer":
             if d.get("source") == d.get("destination"):
@@ -362,7 +387,7 @@ def whales():
         if post(f"{head}: {gram:,.0f} $GRAM (${usd:,.0f})\n{line}\n\n"
                 f"Verify: https://tonviewer.com/transaction/{tx}\nData: TON Center · {FOOT}"):
             done.append(a["action_id"])
-    state["whale_time"], state["whale_ids"] = newest, done[-200:]
+    state["whale_time"], state["whale_ids"] = int(now) - 60, done[-200:]
 
 def network():
     data = get(f"{TC}/masterchainInfo", {"X-API-Key": os.environ["TONCENTER_KEY"]})
