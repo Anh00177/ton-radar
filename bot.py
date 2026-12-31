@@ -341,6 +341,7 @@ def dex():
         old = seen.get(address, 0)
         if old >= LIQ_MIN and liq <= old * (1 - LIQ_DROP):
             post(message(f"💧🚨 ${symbol} liquidity removed", f"Pool ${old:,.0f} → ${liq:,.0f}",
+                         "ℹ️ Much of the money for trading left this pool. Selling may get hard.",
                          "⚠️ Possible scam sign", source="gt"), buttons=links)
 
         if liq < DEX_LIQ or age < DEX_AGE_DAYS * 86400 or trades < DEX_TRADES:
@@ -352,6 +353,7 @@ def dex():
         if (hour >= SPIKE_MIN and hour >= SPIKE_TIMES * volume / 24
                 and now - sent.get(key, {}).get("time", 0) > 6 * 3600):
             if post(message(f"📊🔥 ${symbol} volume spike", f"${hour:,.0f} traded in 1 hour",
+                            "ℹ️ Much busier than usual. It can mean buying or selling.",
                             source="gt"), buttons=links):
                 sent[key] = {"time": now}
 
@@ -366,7 +368,8 @@ def dex():
         warning = "⚠️ Tiny pool, very high risk" if liq < TINY_POOL else "⚠️ High risk"
         single = "One data source only" if other is None else ""
         if post(message(f"{level[1]} ${symbol} +{change:.0f}% · 24h",
-                        f"Volume ${volume:,.0f} · Liquidity ${liq:,.0f}", warning, single,
+                        f"Traded: ${volume:,.0f} · Pool money: ${liq:,.0f}",
+                        "ℹ️ Price rose fast. It can fall just as fast.", warning, single,
                         source="gt"),
                 card("DEX SPIKE IN 24 HOURS", name, f"+{change:.0f}%", warning.replace("⚠️ ", "")),
                 links):
@@ -395,7 +398,9 @@ def whales():
         for m in data.get("messages", []):
             gram = int(m.get("value") or 0) / 1e9
             if (gram * price >= WHALE_USD and not m.get("bounced") and m["hash"] not in done
-                    and m.get("source") != m.get("destination")):
+                    and m.get("source") != m.get("destination")
+                    and not str(m.get("source")).startswith("-1:")
+                    and not str(m.get("destination")).startswith("-1:")):
                 found[m["hash"]] = (gram, m)
         if len(data.get("messages", [])) < limit:
             break
@@ -406,13 +411,24 @@ def whales():
     def who(address):
         info = book.get(address) or {}
         friendly = info.get("user_friendly") or address or "?"
-        return info.get("domain") or f"{friendly[:6]}…{friendly[-4:]}"
+        return info.get("domain") or f"Unnamed wallet …{friendly[-4:]}"
 
-    for gram, m in sorted(found.values(), key=lambda x: -x[0])[:3]:
+    amounts = set()
+    for gram, m in sorted(found.values(), key=lambda x: -x[0]):
+        if len(amounts) >= 3:
+            break
+        if round(gram, -2) in amounts:     # same money passing to the next wallet
+            done.append(m["hash"])
+            continue
+        amounts.add(round(gram, -2))
         raw = m.get("in_msg_tx_hash") or m.get("out_msg_tx_hash") or ""
         tx = base64.b64decode(raw).hex()
-        if post(message(f"🐋 {gram:,.0f} GRAM · ${gram * price:,.0f}",
-                        f"{esc(who(m.get('source')))} → {esc(who(m.get('destination')))}", source="tc"),
+        if post(message(f"🐋 Big transfer: {gram:,.0f} GRAM",
+                        f"Worth about ${gram * price:,.0f}",
+                        f"From: {esc(who(m.get('source')))}",
+                        f"To: {esc(who(m.get('destination')))}",
+                        "ℹ️ Money moved between wallets. This alone does not mean buying or selling.",
+                        source="tc"),
                 buttons=[("🔍 View transaction", f"https://tonviewer.com/transaction/{tx}")]):
             done.append(m["hash"])
     state["whale_time"], state["whale_ids"] = int(now) - 60, done[-200:]
@@ -472,7 +488,8 @@ def defi():
     change = (tvl[-1]["tvl"] / tvl[-2]["tvl"] - 1) * 100
     if abs(change) >= TVL_MOVE:
         post(message(f"{mood(change)} TON DeFi locked value {change:+.0f}% · 1d",
-                     f"Now ${tvl[-1]['tvl']:,.0f}", source="dl"),
+                     f"Now ${tvl[-1]['tvl']:,.0f}",
+                     "ℹ️ Total money deposited in TON finance apps.", source="dl"),
              buttons=[("📊 Details", "https://defillama.com/chain/ton")])
     volume = get("https://api.llama.fi/overview/dexs/ton?excludeTotalDataChart=true"
                  "&excludeTotalDataChartBreakdown=true")
@@ -506,7 +523,8 @@ def gifts():
     if top:
         rows_ = [f'{mood(c)} <a href="https://fragment.com/gifts/{esc(n)}">{esc(n)}</a> '
                  f'<b>{c:+.0f}%</b> · {o:g} → {w:g} GRAM' for c, n, o, w in top]
-        post(message("🎁 Gift floor movers · 1d", *rows_, source="gf"))
+        post(message("🎁 Gift floor movers · 1d", *rows_,
+                     "ℹ️ Floor = cheapest listed price.", source="gf"))
     state["gift_day"] = days[1]
 
 def nfts():
@@ -537,7 +555,8 @@ def nfts():
     top = sorted(moves, key=lambda m: -abs(m[0]))[:5]
     if top:
         rows_ = [f"{mood(c)} {esc(n)} <b>{c:+.0f}%</b> · floor {f:g} GRAM" for c, n, f in top]
-        post(message("🖼 NFT floor movers · 1d", *rows_, source="cg"))
+        post(message("🖼 NFT floor movers · 1d", *rows_,
+                     "ℹ️ Floor = cheapest listed price.", source="cg"))
     return f"{len(ids[:NFT_MAX])} TON collections checked"
 
 # ---------------- Main ----------------
