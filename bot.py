@@ -83,14 +83,15 @@ def tg(method, fields, photo=None):
 def esc(value):
     return html.escape(str(value), quote=False)
 
-def via(key):
+def via(key, link=None):
     name, url = VIA[key]
+    url = link or url
     return f'<i>via <a href="{url}">{name}</a></i>'
 
-def message(title, *lines, source=None):
+def message(title, *lines, source=None, link=None):
     """One clean layout for every post."""
     text = "\n".join([f"<b>{title}</b>", *[l for l in lines if l]])
-    return text + ("\n\n" + via(source) if source else "")
+    return text + ("\n\n" + via(source, link) if source else "")
 
 def keyboard(buttons):
     return {"inline_keyboard": [[{"text": label, "url": url} for label, url in buttons]]}
@@ -207,10 +208,13 @@ def money(x):
 
 def ton_only_ids():
     """Coins that exist only on TON. Refreshed once a day."""
-    if now - state.get("ids_time", 0) > 86400:
+    if now - state.get("ids_time", 0) > 86400 or "addr" not in state:
         coins = cg("/coins/list", include_platform="true")
         state["ids"] = [c["id"] for c in coins
                         if set(c.get("platforms") or {}) == {"the-open-network"}]
+        state["addr"] = {c["id"]: c["platforms"]["the-open-network"] for c in coins
+                         if (c.get("platforms") or {}).get("the-open-network")
+                         and (c["id"] in ALWAYS or c["id"] in state["ids"])}
         state["ids_time"] = now
     return set(state["ids"]) | ALWAYS
 
@@ -253,7 +257,11 @@ def coins():
         if not is_tracked(c, track, first_run):
             continue
         cid, name, sym, price = c["id"], c["name"], c["symbol"].upper(), c["current_price"]
-        chart = [("📈 Chart", f"https://www.coingecko.com/en/coins/{cid}")]
+        page = f"https://www.coingecko.com/en/coins/{cid}"
+        chart = [("📈 Chart", page)]
+        contract = state.get("addr", {}).get(cid)
+        if contract:
+            chart.append(("🔍 Token", f"https://tonviewer.com/{contract}"))
         if cid == "the-open-network":
             state["gram_price"] = price
             round_levels(price, chart)
@@ -268,8 +276,13 @@ def coins():
         if change is None or abs(change) < MOVE_1H or now - sent.get(cid, 0) < 3600:
             continue
         up = change > 0
+        cap, vol = c.get("market_cap"), c.get("total_volume")
         text = message(f"{mood(change)} ${esc(sym)} {change:+.1f}% · 1h",
-                       f"{esc(name)} · ${money(price)}", source="cg")
+                       f"{esc(name)} · ${money(price)}",
+                       f"Market cap: ${cap:,.0f}" if cap else "",
+                       f"24h volume: ${vol:,.0f}" if vol else "",
+                       f"Contract: <code>{esc(contract)}</code>" if contract else "",
+                       source="cg", link=page)
         if abs(change) >= SUSPECT_MOVE:
             ok = draft("⚠️ Very big move, please check before posting\n\n" + text, chart)
         else:
@@ -333,7 +346,14 @@ def dex():
         age = now - datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp() if created else 0
         base_id = p["relationships"]["base_token"]["data"]["id"]
         symbol = esc(name.split(" / ")[0])
-        links = [("📈 Chart", f"https://www.geckoterminal.com/ton/pools/{address}"),
+        pool_page = f"https://www.geckoterminal.com/ton/pools/{address}"
+        contract = base_id.split("_", 1)[-1]
+        exchange = ((p["relationships"].get("dex") or {}).get("data") or {}).get("id", "")
+        price_now = number(a, "base_token_price_usd")
+        details = [f"DEX: {esc(exchange)}" if exchange else "",
+                   f"Price: ${money(price_now)}" if price_now else "",
+                   f"Contract: <code>{esc(contract)}</code>"]
+        links = [("📈 Chart", pool_page),
                  ("🔍 Token", f"https://tonviewer.com/{base_id.split('_', 1)[-1]}")]
         liq_now[address] = liq
 
@@ -342,7 +362,7 @@ def dex():
         if old >= LIQ_MIN and liq <= old * (1 - LIQ_DROP):
             post(message(f"💧🚨 ${symbol} liquidity removed", f"Pool ${old:,.0f} → ${liq:,.0f}",
                          "ℹ️ Much of the money for trading left this pool. Selling may get hard.",
-                         "⚠️ Possible scam sign", source="gt"), buttons=links)
+                         "⚠️ Possible scam sign", *details, source="gt", link=pool_page), buttons=links)
 
         if liq < DEX_LIQ or age < DEX_AGE_DAYS * 86400 or trades < DEX_TRADES:
             continue
@@ -354,7 +374,7 @@ def dex():
                 and now - sent.get(key, {}).get("time", 0) > 6 * 3600):
             if post(message(f"📊🔥 ${symbol} volume spike", f"${hour:,.0f} traded in 1 hour",
                             "ℹ️ Much busier than usual. It can mean buying or selling.",
-                            source="gt"), buttons=links):
+                            *details, source="gt", link=pool_page), buttons=links):
                 sent[key] = {"time": now}
 
         # 2x / 3x / 5x
@@ -370,7 +390,7 @@ def dex():
         if post(message(f"{level[1]} ${symbol} +{change:.0f}% · 24h",
                         f"Traded: ${volume:,.0f} · Pool money: ${liq:,.0f}",
                         "ℹ️ Price rose fast. It can fall just as fast.", warning, single,
-                        source="gt"),
+                        *details, source="gt", link=pool_page),
                 card("DEX SPIKE IN 24 HOURS", name, f"+{change:.0f}%", warning.replace("⚠️ ", "")),
                 links):
             sent[token] = {"level": level[0], "time": now}
@@ -411,7 +431,8 @@ def whales():
     def who(address):
         info = book.get(address) or {}
         friendly = info.get("user_friendly") or address or "?"
-        return info.get("domain") or f"Unnamed wallet …{friendly[-4:]}"
+        label = info.get("domain") or f"{friendly[:6]}…{friendly[-6:]}"
+        return f'<a href="https://tonviewer.com/{esc(friendly)}">{esc(label)}</a>'
 
     amounts = set()
     for gram, m in sorted(found.values(), key=lambda x: -x[0]):
@@ -425,10 +446,10 @@ def whales():
         tx = base64.b64decode(raw).hex()
         if post(message(f"🐋 Big transfer: {gram:,.0f} GRAM",
                         f"Worth about ${gram * price:,.0f}",
-                        f"From: {esc(who(m.get('source')))}",
-                        f"To: {esc(who(m.get('destination')))}",
+                        f"From: {who(m.get('source'))}",
+                        f"To: {who(m.get('destination'))}",
                         "ℹ️ Money moved between wallets. This alone does not mean buying or selling.",
-                        source="tc"),
+                        f"Tx hash: <code>{tx}</code>"),
                 buttons=[("🔍 View transaction", f"https://tonviewer.com/transaction/{tx}")]):
             done.append(m["hash"])
     state["whale_time"], state["whale_ids"] = int(now) - 60, done[-200:]
