@@ -39,6 +39,7 @@ MEDIA_FEEDS = {"Cointelegraph": "https://cointelegraph.com/rss",
                "The Block": "https://www.theblock.co/rss.xml"}
 MEDIA_WORDS = r"\b(Toncoin|TON|Gram|Telegram|The Open Network)\b"
 BOARD_EVERY = 18 * 60       # live top 10 board: update about every 20 minutes
+LIVE_URL = "https://anh00177.github.io/ton-radar/"   # second-by-second price page (index.html)
 WORLD_PER_DAY = 3          # big world events, at most this many drafts a day
 WORLD_FEEDS = {"BBC World": "https://feeds.bbci.co.uk/news/world/rss.xml",
                "BBC Business": "https://feeds.bbci.co.uk/news/business/rss.xml",
@@ -398,6 +399,8 @@ def approvals():
             delete_post(words[1] if len(words) > 1 else "", message["chat"]["id"])
         if words[:1] == ["/welcome"] and str(message["from"]["id"]) == OWNER:
             welcome(message["chat"]["id"])
+        if words[:1] in (["/add"], ["/remove"]) and str(message["from"]["id"]) == OWNER:
+            watch_command(words, message["chat"]["id"])
         click = u.get("callback_query")
         if not click or str(click["from"]["id"]) != OWNER:
             continue
@@ -464,39 +467,6 @@ def keep_first(token, change, price):
     for old in [k for k, v in waves.items() if now - v["time"] > 7 * 86400]:
         del waves[old]
     waves.setdefault(token, {"change": change, "price": price, "time": now})
-
-# ---------------- Weekly poll ----------------
-def weekly_poll():
-    """A Gram up or down poll. After 7 days: show the result and start a new one."""
-    price = state.get("gram_price")
-    channel = os.environ["CHANNEL"]
-    if not price:
-        return
-    poll = state.get("poll")
-    if poll and poll["channel"] != channel:
-        poll = None
-    if poll and now - poll["time"] < 7 * 86400:
-        return
-    if poll:
-        change = (price / poll["price"] - 1) * 100
-        votes = ""
-        try:
-            result = tg("stopPoll", {"chat_id": channel, "message_id": poll["id"]})["result"]
-            total = result["total_voter_count"]
-            if total:
-                right = result["options"][0 if change >= 0 else 1]["voter_count"]
-                votes = f"{right / total * 100:.0f}% of {total:,} voters were right"
-        except (RuntimeError, KeyError) as e:
-            print("Poll result not available:", e)
-        if not post(message(f"🗳 Poll result: Gram went {'up 📈' if change >= 0 else 'down 📉'}",
-                     f"${money(poll['price'])} → ${money(price)} ({change:+.1f}% in {(now - poll['time']) / 86400:.0f} days)",
-                     votes, tags("poll"))):
-            return
-        state["poll"] = None
-    sent = tg("sendPoll", {"chat_id": channel,
-                           "question": f"Gram is ${money(price)} now. In 7 days: up or down?",
-                           "options": json.dumps([{"text": "📈 Up"}, {"text": "📉 Down"}])})
-    state["poll"] = {"id": sent["result"]["message_id"], "price": price, "time": now, "channel": channel}
 
 # ---------------- Coins ----------------
 def money(x):
@@ -1185,20 +1155,53 @@ def price_text(value):
         return f"${value:,.2f}"
     return f"${value:.4g}" if value >= 0.0001 else f"${money(value)}"
 
-def ton_stats():
-    """TON DeFi value and DEX volume, refreshed every 6 hours."""
-    saved = state.get("ton_stats", {})
-    if now - saved.get("time", 0) < 6 * 3600:
-        return saved
+def watch_command(words, reply_to):
+    """/add EQ... puts a coin on the board, /remove EQ... takes it off."""
+    watch = state.setdefault("watch", [])
     try:
-        saved["tvl"] = get("https://api.llama.fi/v2/historicalChainTvl/ton")[-1]["tvl"]
-        saved["dex"] = get("https://api.llama.fi/overview/dexs/ton?excludeTotalDataChart=true"
-                           "&excludeTotalDataChartBreakdown=true").get("total24h")
-        saved["time"] = now
-        state["ton_stats"] = saved
+        address = words[1]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{48}", address):
+            raise ValueError
+        raw = raw_address(address)
+    except (IndexError, ValueError):
+        send("Send it like this: /add CONTRACT_ADDRESS (or /remove CONTRACT_ADDRESS)", chat=reply_to)
+        return
+    watch[:] = [a for a in watch if raw_address(a) != raw]
+    if words[0] == "/add":
+        if len(watch) >= 8:
+            send("The list is full (8 coins). Remove one first.", chat=reply_to)
+            return
+        watch.append(address)
+    if state.get("board"):
+        state["board"]["time"] = 0          # refresh the board now
+    send(f"Watch list: {len(watch)} coins", chat=reply_to)
+
+def watch_lines():
+    watch = state.get("watch", [])
+    if not watch:
+        return []
+    try:
+        pairs = get("https://api.dexscreener.com/tokens/v1/ton/" + ",".join(watch))
+        best = {}
+        for pair in pairs:
+            key = raw_address(pair["baseToken"]["address"])
+            size = (pair.get("liquidity") or {}).get("usd") or 0
+            if pair.get("priceUsd") and size >= best.get(key, (-1,))[0]:
+                best[key] = (size, pair)
+        lines = []
+        for address in watch:
+            if raw_address(address) not in best:
+                continue
+            pair = best[raw_address(address)][1]
+            change = (pair.get("priceChange") or {}).get("h24")
+            link = f"https://dexscreener.com/ton/{pair['pairAddress']}"
+            lines.append(f'<a href="{link}">${esc(pair["baseToken"]["symbol"][:10])}</a> '
+                         f'{price_text(float(pair["priceUsd"]))}'
+                         + (f" ({float(change):+.1f}%)" if change is not None else ""))
+        return lines
     except Exception as e:
-        print("TON stats failed:", e)
-    return saved
+        print("Watch list failed:", e)
+        return []
 
 def board():
     """One pinned post that is edited again and again."""
@@ -1219,24 +1222,21 @@ def board():
         lines.append(f"{i:>2} {c['symbol'].upper()[:5]:<5} {price_text(c['current_price']):>9} "
                      f"{change:>+6.1f}%")
     gram = state.get("gram", {})
-    stats = ton_stats()
-    ton = []
+    ton = ""
     if state.get("gram_price"):
-        change = f" ({gram['change']:+.1f}% 24h)" if gram.get("change") is not None else ""
-        ton.append(f"Gram: <b>{price_text(state['gram_price'])}</b>{change}")
-    if gram.get("rank"):
-        ton.append(f"Rank by market value: #{gram['rank']}")
-    if stats.get("tvl"):
-        ton.append(f"TON DeFi value: {short(stats['tvl'])}")
-    if stats.get("dex"):
-        ton.append(f"TON DEX volume 24h: {short(stats['dex'])}")
-    text = "\n".join(["📊 <b>Top 10 crypto · live board</b>",
-                      "<pre>" + esc("\n".join(lines)) + "</pre>",
-                      "💎 <b>TON today</b>",
-                      "<blockquote>" + "\n".join(ton) + "</blockquote>" if ton else "",
-                      f"<i>🕒 Updated {datetime.now(timezone.utc):%d %b · %H:%M} UTC · 24h change</i>",
-                      via("cg")])
-    buttons = [("📈 Live chart", "https://www.coingecko.com")]
+        ton = f"💎 Gram <b>{price_text(state['gram_price'])}</b>"
+        if gram.get("change") is not None:
+            ton += f" ({gram['change']:+.1f}%)"
+        if gram.get("rank"):
+            ton += f" · Rank #{gram['rank']}"
+    watched = watch_lines()
+    text = "\n".join(p for p in [
+        "📊 <b>Top 10 · 24h</b>",
+        "<pre>" + esc("\n".join(lines)) + "</pre>",
+        ton,
+        "<blockquote>🎣 <b>Watch list</b>\n" + "\n".join(watched) + "</blockquote>" if watched else "",
+        f"<i>🕒 {datetime.now(timezone.utc):%d %b · %H:%M} UTC</i> · " + via("cg")] if p)
+    buttons = [("⚡ Live prices", LIVE_URL)]
     if old:
         try:
             tg("editMessageText", {"chat_id": channel, "message_id": old["id"], "text": text,
@@ -1314,7 +1314,7 @@ def main():
             state.update(json.load(f))
     test = os.environ.get("TEST") == "true"
     report, failed = [], []
-    for job in (approvals, coins, dex, whales, coin_whales, network, news, media, world, releases, movers, defi, gifts, nfts, follow_up, weekly_poll, board, fear_greed, trending):
+    for job in (approvals, coins, dex, whales, coin_whales, network, news, media, world, releases, movers, defi, gifts, nfts, follow_up, board, fear_greed, trending):
         try:
             note_ = job()
             report.append(f"✅ {job.__name__}" + (f" ({note_})" if note_ else ""))
