@@ -110,10 +110,12 @@ def via(key, link=None):
 
 def message(title, *lines, source=None, link=None):
     """One clean layout for every post: headline, boxed facts, notes, footer."""
-    facts, extra, notes, foot, check = [], [], [], [], ""
+    facts, extra, notes, foot, check, also = [], [], [], [], "", ""
     for line in (l for l in lines if l):
         if line.startswith("#"):
             foot.append(line)
+        elif line.startswith("🔎"):
+            also = f"<blockquote>{line}</blockquote>"
         elif line.startswith("🛡"):
             check = f"<blockquote expandable>{line}</blockquote>"
         elif line.startswith(("Contract:", "Tx hash:")):
@@ -126,7 +128,7 @@ def message(title, *lines, source=None, link=None):
             facts.append(line)
     parts = [f"<b>{title}</b>",
              "<blockquote>" + "\n".join(facts) + "</blockquote>" if facts else "",
-             "\n".join(notes), check, "\n".join(extra)]
+             also, "\n".join(notes), check, "\n".join(extra)]
     text = "\n".join(p for p in parts if p)
     end = " · ".join(([via(source, link)] if source else []) + foot)
     return text + ("\n\n" + end if end else "")
@@ -403,6 +405,9 @@ def approvals():
             if isinstance(item, str):               # draft made by the older version
                 item = {"text": esc(item), "links": None}
             send(item["text"], buttons=item["links"])
+            if item["links"]:
+                plain = html.unescape(re.sub(r"<[^>]+>", "", item["text"]))
+                remember("approved", {"title": plain, "url": item["links"][0][1]})
         for method, fields in (
             ("answerCallbackQuery", {"callback_query_id": click["id"]}),
             ("editMessageReplyMarkup", {"chat_id": click["message"]["chat"]["id"],
@@ -411,6 +416,85 @@ def approvals():
                 tg(method, fields)
             except RuntimeError as e:
                 print(e)   # old button presses cannot be answered
+
+# ---------------- What else happened ----------------
+def remember(key, item, hours=24):
+    """Keep short-lived facts for later alerts."""
+    rows_ = [r for r in state.get(key, []) if now - r["time"] < hours * 3600 and r.get("id") != item.get("id")]
+    state[key] = (rows_ + [{**item, "time": now}])[-100:]
+
+def what_else(symbol, name=""):
+    """Other things we saw for this coin. Empty if there is nothing to add."""
+    sym = symbol.upper()
+    found = []
+    busy = state.get("busy", {}).get(sym)
+    if busy and now - busy[1] < 3600:
+        found.append(f"📊 DEX volume last hour: {busy[0]:.1f}x its 24h average")
+    moved = [r for r in state.get("jmoves", []) if r["sym"] == sym and now - r["time"] < 3 * 3600]
+    if moved:
+        found.append(f"🐋 Big transfers, last 3h: {len(moved)} (largest {short(max(r['usd'] for r in moved))})")
+    words = [sym] + ([name] if len(name) > 2 else [])
+    if sym in ("GRAM", "TON"):
+        words = ["Gram", "GRAM", "Toncoin"]
+    pattern = r"(?<!\w)\$?(" + "|".join(re.escape(w) for w in words) + r")(?!\w)"
+    for r in reversed(state.get("approved", [])):
+        # short tickers must be written exactly, so that normal words do not match
+        if now - r["time"] < 86400 and re.search(pattern, r["title"], 0 if len(sym) < 5 else re.I):
+            found.append(f'📰 <a href="{html.escape(r["url"])}">Related news</a>')
+            break
+    return "🔎 <b>What else happened</b>\n" + "\n".join(found) if found else ""
+
+# ---------------- Second wave ----------------
+def earlier_alert(token, price):
+    """Lines about our first alert for this coin in the last 7 days."""
+    first = state.get("waves", {}).get(token)
+    if not first or now - first["time"] > 7 * 86400:
+        return []
+    hours = (now - first["time"]) / 3600
+    ago = f"{hours / 24:.0f} days ago" if hours >= 48 else f"{max(hours, 1):.0f} hours ago"
+    lines = [f"🔁 First alert: +{first['change']:.0f}% · {ago}"]
+    if price and first.get("price"):
+        lines.append(f"Price since that alert: {(price / first['price'] - 1) * 100:+.0f}%")
+    return lines
+
+def keep_first(token, change, price):
+    waves = state.setdefault("waves", {})
+    for old in [k for k, v in waves.items() if now - v["time"] > 7 * 86400]:
+        del waves[old]
+    waves.setdefault(token, {"change": change, "price": price, "time": now})
+
+# ---------------- Weekly poll ----------------
+def weekly_poll():
+    """A Gram up or down poll. After 7 days: show the result and start a new one."""
+    price = state.get("gram_price")
+    channel = os.environ["CHANNEL"]
+    if not price:
+        return
+    poll = state.get("poll")
+    if poll and poll["channel"] != channel:
+        poll = None
+    if poll and now - poll["time"] < 7 * 86400:
+        return
+    if poll:
+        change = (price / poll["price"] - 1) * 100
+        votes = ""
+        try:
+            result = tg("stopPoll", {"chat_id": channel, "message_id": poll["id"]})["result"]
+            total = result["total_voter_count"]
+            if total:
+                right = result["options"][0 if change >= 0 else 1]["voter_count"]
+                votes = f"{right / total * 100:.0f}% of {total:,} voters were right"
+        except (RuntimeError, KeyError) as e:
+            print("Poll result not available:", e)
+        if not post(message(f"🗳 Poll result: Gram went {'up 📈' if change >= 0 else 'down 📉'}",
+                     f"${money(poll['price'])} → ${money(price)} ({change:+.1f}% in {(now - poll['time']) / 86400:.0f} days)",
+                     votes, tags("poll"))):
+            return
+        state["poll"] = None
+    sent = tg("sendPoll", {"chat_id": channel,
+                           "question": f"Gram is ${money(price)} now. In 7 days: up or down?",
+                           "options": json.dumps([{"text": "📈 Up"}, {"text": "📉 Down"}])})
+    state["poll"] = {"id": sent["result"]["message_id"], "price": price, "time": now, "channel": channel}
 
 # ---------------- Coins ----------------
 def money(x):
@@ -502,7 +586,7 @@ def coins():
                        f"Market cap: ${cap:,.0f}" if cap else "",
                        f"24h volume: ${vol:,.0f}" if vol else "",
                        f"Contract: <code>{esc(contract)}</code>" if contract else "",
-                       tags(sym), source="cg", link=page)
+                       what_else(sym, name), tags(sym), source="cg", link=page)
         if abs(change) >= SUSPECT_MOVE:
             ok = draft("⚠️ Very big move, please check before posting\n\n" + text, chart)
         else:
@@ -696,6 +780,9 @@ def dex():
         if liq < DEX_LIQ or age < DEX_AGE_DAYS * 86400 or trades < DEX_TRADES:
             continue
         token = p["relationships"]["base_token"]["data"]["id"]
+        ticker = name.split(" / ")[0].upper()
+        if volume and hour >= SPIKE_MIN and hour >= 2 * volume / 24:
+            state.setdefault("busy", {})[ticker] = [hour / (volume / 24), now]
 
         # sudden volume
         key = "vol:" + token
@@ -719,10 +806,13 @@ def dex():
             continue
         warning = "⚠️ Tiny pool, very high risk" if liq < TINY_POOL else "⚠️ High risk"
         single = "One data source only" if other is None else ""
-        if post(message(f"{level[1]} ${symbol} +{change:.0f}% · 24h",
+        again = earlier_alert(token, price_now)
+        heading = f"🔁 ${symbol} spiking again" if again else f"{level[1]} ${symbol}"
+        if post(message(f"{heading} +{change:.0f}% · 24h", *again,
                         f"Traded: ${volume:,.0f} · Pool money: ${liq:,.0f}",
                         "ℹ️ Price rose fast. It can fall just as fast.", warning, single,
-                        *details, safety(contract), tags(name.split(" / ")[0], "spike"),
+                        what_else(ticker), *details, safety(contract),
+                        tags(name.split(" / ")[0], "spike", "secondwave" if again else ""),
                         source="gt", link=pool_page),
                 card("DEX SPIKE · 24H", name, f"+{change:.0f}%", warning.replace("⚠️ ", ""), True,
                      (("Traded 24h", short(volume)), ("Pool money", short(liq)),
@@ -730,6 +820,7 @@ def dex():
                      dex_history(address), "Last 48 hours"),
                 links):
             sent[token] = {"level": level[0], "time": now}
+            keep_first(token, change, price_now)
             if price_now:
                 state.setdefault("follow", []).append(
                     {"address": address, "symbol": name.split(" / ")[0],
@@ -824,6 +915,7 @@ def coin_whales():
                     and t.get("source") != t.get("destination")
                     and t["transaction_hash"] not in done):
                 found.append((usd, amount, coin, t, data.get("address_book", {})))
+                remember("jmoves", {"id": t["transaction_hash"], "sym": coin["sym"], "usd": usd}, hours=3)
 
     def who(address, book):
         info = book.get(address) or {}
@@ -1089,7 +1181,7 @@ def main():
             state.update(json.load(f))
     test = os.environ.get("TEST") == "true"
     report, failed = [], []
-    for job in (approvals, coins, dex, whales, coin_whales, network, news, media, world, releases, movers, defi, gifts, nfts, follow_up):
+    for job in (approvals, coins, dex, whales, coin_whales, network, news, media, world, releases, movers, defi, gifts, nfts, follow_up, weekly_poll):
         try:
             note_ = job()
             report.append(f"✅ {job.__name__}" + (f" ({note_})" if note_ else ""))
