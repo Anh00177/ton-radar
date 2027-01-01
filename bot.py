@@ -149,13 +149,19 @@ def keyboard(buttons):
     keys = [{"text": label, "url": url} for label, url in buttons]
     return {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
 
-def add_share(result, buttons):
-    """Adds a button that forwards this exact post, with a link back to the channel."""
+def add_share(result, buttons, text):
+    """Adds a button that shares this post's words, with a link to the post."""
     channel = os.environ["CHANNEL"]
     mid = (result or {}).get("result", {}).get("message_id")
     if not mid or not channel.startswith("@"):
         return
-    link = "https://t.me/share/url?" + urllib.parse.urlencode({"url": f"https://t.me/{channel[1:]}/{mid}"})
+    plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+    words = [l for l in plain.split("\n") if l and not l.startswith(("Contract:", "Tx hash:", "\U0001f552", "via "))]
+    short_text = "\n".join(words)
+    if len(short_text) > 300:
+        short_text = short_text[:299].rsplit("\n", 1)[0] + "\u2026"
+    link = "https://t.me/share/url?" + urllib.parse.urlencode(
+        {"url": f"https://t.me/{channel[1:]}/{mid}", "text": short_text}, quote_via=urllib.parse.quote)
     try:
         tg("editMessageReplyMarkup", {"chat_id": channel, "message_id": mid,
                                       "reply_markup": json.dumps(keyboard(list(buttons or []) +
@@ -177,7 +183,7 @@ def send(text, chat=None, photo=None, buttons=None, **extra):
     else:
         result = tg("sendMessage", {**fields, "text": text, "disable_web_page_preview": "true"})
     if chat is None:
-        add_share(result, buttons)
+        add_share(result, buttons, text)
     return result
 
 def mood(change):
