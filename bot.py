@@ -38,6 +38,7 @@ MEDIA_FEEDS = {"Cointelegraph": "https://cointelegraph.com/rss",
                "Decrypt": "https://decrypt.co/feed",
                "The Block": "https://www.theblock.co/rss.xml"}
 MEDIA_WORDS = r"\b(Toncoin|TON|Gram|Telegram|The Open Network)\b"
+BOARD_EVERY = 18 * 60       # live top 10 board: update about every 20 minutes
 WORLD_PER_DAY = 3          # big world events, at most this many drafts a day
 WORLD_FEEDS = {"BBC World": "https://feeds.bbci.co.uk/news/world/rss.xml",
                "BBC Business": "https://feeds.bbci.co.uk/news/business/rss.xml",
@@ -56,6 +57,7 @@ VIA = {"cg": ("CoinGecko", "https://www.coingecko.com"),
        "gt": ("GeckoTerminal", "https://www.geckoterminal.com"),
        "tc": ("TON Center", "https://toncenter.com"),
        "dl": ("DefiLlama", "https://defillama.com"),
+       "fg": ("Alternative.me", "https://alternative.me/crypto/fear-and-greed-index/"),
        "gf": ("Baltic Assets (CC BY 4.0)", "https://balticassets.eu")}
 now = time.time()
 posted = 0
@@ -367,7 +369,7 @@ def delete_post(link, reply_to):
 def welcome(reply_to):
     """/welcome posts the channel introduction and pins it."""
     text = message("👋 Welcome to Ton Radar",
-                   "🚀 Coin moves and DEX spikes", "🐋 Big transfers",
+                   "📊 Live top 10 price board", "🚀 Coin moves and DEX spikes", "🐋 Big transfers",
                    "🎨 Gifts, NFTs and DeFi", "📰 TON and world news",
                    "ℹ️ Alerts are automatic and can be late. Tap #tags to see past alerts.",
                    "⚠️ We never ask for your wallet phrase or money.")
@@ -562,6 +564,7 @@ def coins():
                                                     "cap": c.get("market_cap") or 0, "seen": now}
         if cid == "the-open-network":
             state["gram_price"] = price
+            state["gram"] = {"rank": c.get("market_cap_rank"), "change": c.get("price_change_percentage_24h")}
             round_levels(price, chart)
         day_change = c.get("price_change_percentage_24h")
         if day_change is not None and cid != "the-open-network":
@@ -1170,6 +1173,136 @@ def nfts():
                        [(n, f"{c:+.0f}%", c > 0) for c, n, f in top]), quiet=True)
     return f"{len(ids[:NFT_MAX])} TON collections checked"
 
+# ---------------- Live top 10 board ----------------
+STABLE = {"usdt", "usdc", "usds", "dai", "usde", "susde", "fdusd", "pyusd", "tusd", "usd1", "usdtb",
+          "usdd", "rlusd", "usdg", "buidl", "usdf", "usdy", "wbtc", "weth", "steth", "wsteth",
+          "weeth", "wbeth", "cbbtc", "wbt", "xaut", "paxg"}
+
+def price_text(value):
+    if value >= 1000:
+        return f"${value:,.0f}"
+    if value >= 1:
+        return f"${value:,.2f}"
+    return f"${value:.4g}" if value >= 0.0001 else f"${money(value)}"
+
+def ton_stats():
+    """TON DeFi value and DEX volume, refreshed every 6 hours."""
+    saved = state.get("ton_stats", {})
+    if now - saved.get("time", 0) < 6 * 3600:
+        return saved
+    try:
+        saved["tvl"] = get("https://api.llama.fi/v2/historicalChainTvl/ton")[-1]["tvl"]
+        saved["dex"] = get("https://api.llama.fi/overview/dexs/ton?excludeTotalDataChart=true"
+                           "&excludeTotalDataChartBreakdown=true").get("total24h")
+        saved["time"] = now
+        state["ton_stats"] = saved
+    except Exception as e:
+        print("TON stats failed:", e)
+    return saved
+
+def board():
+    """One pinned post that is edited again and again."""
+    channel = os.environ["CHANNEL"]
+    old = state.get("board")
+    if old and old["channel"] != channel:
+        old = None
+    if old and now - old["time"] < BOARD_EVERY:
+        return
+    rows_ = cg("/coins/markets", vs_currency="usd", order="market_cap_desc", per_page=30)
+    top = [c for c in rows_ if c.get("current_price") and c["symbol"].lower() not in STABLE
+           and not any(w in c["name"].lower() for w in ("wrapped", "staked", "bridged"))][:10]
+    if not top:
+        raise RuntimeError("CoinGecko gave no data")
+    lines = []
+    for i, c in enumerate(top, 1):
+        change = c.get("price_change_percentage_24h") or 0
+        lines.append(f"{i:>2} {c['symbol'].upper()[:5]:<5} {price_text(c['current_price']):>9} "
+                     f"{change:>+6.1f}%")
+    gram = state.get("gram", {})
+    stats = ton_stats()
+    ton = []
+    if state.get("gram_price"):
+        change = f" ({gram['change']:+.1f}% 24h)" if gram.get("change") is not None else ""
+        ton.append(f"Gram: <b>{price_text(state['gram_price'])}</b>{change}")
+    if gram.get("rank"):
+        ton.append(f"Rank by market value: #{gram['rank']}")
+    if stats.get("tvl"):
+        ton.append(f"TON DeFi value: {short(stats['tvl'])}")
+    if stats.get("dex"):
+        ton.append(f"TON DEX volume 24h: {short(stats['dex'])}")
+    text = "\n".join(["📊 <b>Top 10 crypto · live board</b>",
+                      "<pre>" + esc("\n".join(lines)) + "</pre>",
+                      "💎 <b>TON today</b>",
+                      "<blockquote>" + "\n".join(ton) + "</blockquote>" if ton else "",
+                      f"<i>🕒 Updated {datetime.now(timezone.utc):%d %b · %H:%M} UTC · 24h change</i>",
+                      via("cg")])
+    buttons = [("📈 Live chart", "https://www.coingecko.com")]
+    if old:
+        try:
+            tg("editMessageText", {"chat_id": channel, "message_id": old["id"], "text": text,
+                                   "parse_mode": "HTML", "disable_web_page_preview": "true",
+                                   "reply_markup": json.dumps(keyboard(buttons + share_button()))})
+            old["time"] = now
+            return
+        except RuntimeError as e:
+            if "not modified" in str(e):
+                return
+            if "not found" not in str(e):
+                raise
+    sent = send(text, buttons=buttons, disable_notification="true")
+    state["board"] = {"id": sent["result"]["message_id"], "time": now, "channel": channel}
+    try:
+        tg("pinChatMessage", {"chat_id": channel, "message_id": state["board"]["id"],
+                              "disable_notification": "true"})
+    except RuntimeError as e:
+        print("Pin failed:", e)
+
+# ---------------- Fear and Greed (once a day) ----------------
+def fear_greed():
+    today = f"{datetime.now(timezone.utc):%Y-%m-%d}"
+    if state.get("fng_day") == today:
+        return
+    data = get("https://api.alternative.me/fng/?limit=2")["data"]
+    if now - int(data[0]["timestamp"]) > 2 * 86400:
+        return "no fresh number"
+    value, before = int(data[0]["value"]), int(data[1]["value"])
+    word = data[0]["value_classification"]
+    face = "😱" if value < 25 else "😨" if value < 45 else "😐" if value <= 55 else "😊" if value <= 75 else "🤑"
+    picture = card("MARKET MOOD", "Fear and Greed", f"{value} / 100", word,
+                   None if 45 <= value <= 55 else value > 55, (("Day before", str(before)),))
+    if post(message(f"{face} Crypto Fear and Greed: {value} · {esc(word)}",
+                    f"Day before: {before}",
+                    "ℹ️ 0 = extreme fear, 100 = extreme greed. Whole crypto market, not only TON.",
+                    tags("mood"), source="fg"), picture, quiet=True):
+        state["fng_day"] = today
+
+# ---------------- Trending on TON (once a day) ----------------
+def trending():
+    today = f"{datetime.now(timezone.utc):%Y-%m-%d}"
+    if state.get("trend_day") == today:
+        return
+    time.sleep(12)
+    found = {}
+    for p in get(f"{GT}/trending_pools")["data"]:
+        a = p["attributes"]
+        symbol = a["name"].split(" / ")[0]
+        if (symbol.upper() in ("TON", "GRAM", "USD₮", "USDT") or symbol in found
+                or number(a, "reserve_in_usd") < DEX_LIQ or number(a, "volume_usd", "h24") < DEX_VOL):
+            continue
+        found[symbol] = (number(a, "price_change_percentage", "h24"), number(a, "volume_usd", "h24"),
+                         a["address"])
+    top = list(found.items())[:5]
+    if top:
+        rows_ = [f'{mood(c)} <a href="https://www.geckoterminal.com/ton/pools/{address}">${esc(sym)}</a> '
+                 f'<b>{c:+.0f}%</b> · traded {short(volume)}' for sym, (c, volume, address) in top]
+        picture = list_card("TRENDING", "Trending on TON DEXs",
+                            [(f"${sym}", f"{c:+.0f}%", c > 0) for sym, (c, _, _) in top])
+        if not post(message("🔥 Trending on TON today", *rows_,
+                            "⚠️ Trending does not mean safe.", tags("trending"), source="gt"),
+                    picture, quiet=True):
+            return
+    state["trend_day"] = today
+
 # ---------------- Main ----------------
 def save():
     with open(STATE, "w") as f:
@@ -1181,7 +1314,7 @@ def main():
             state.update(json.load(f))
     test = os.environ.get("TEST") == "true"
     report, failed = [], []
-    for job in (approvals, coins, dex, whales, coin_whales, network, news, media, world, releases, movers, defi, gifts, nfts, follow_up, weekly_poll):
+    for job in (approvals, coins, dex, whales, coin_whales, network, news, media, world, releases, movers, defi, gifts, nfts, follow_up, weekly_poll, board, fear_greed, trending):
         try:
             note_ = job()
             report.append(f"✅ {job.__name__}" + (f" ({note_})" if note_ else ""))
