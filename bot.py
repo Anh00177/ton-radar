@@ -109,9 +109,27 @@ def via(key, link=None):
     return f'<i>via <a href="{url}">{name}</a></i>'
 
 def message(title, *lines, source=None, link=None):
-    """One clean layout for every post."""
-    text = "\n".join([f"<b>{title}</b>", *[l for l in lines if l]])
-    return text + ("\n\n" + via(source, link) if source else "")
+    """One clean layout for every post: headline, boxed facts, notes, footer."""
+    facts, extra, notes, foot, check = [], [], [], [], ""
+    for line in (l for l in lines if l):
+        if line.startswith("#"):
+            foot.append(line)
+        elif line.startswith("🛡"):
+            check = f"<blockquote expandable>{line}</blockquote>"
+        elif line.startswith(("Contract:", "Tx hash:")):
+            extra.append(line)
+        elif line.startswith("ℹ️"):
+            notes.append(f"<i>{line}</i>")
+        elif line.startswith("⚠️"):
+            notes.append(f"<b>{line}</b>")
+        else:
+            facts.append(line)
+    parts = [f"<b>{title}</b>",
+             "<blockquote>" + "\n".join(facts) + "</blockquote>" if facts else "",
+             "\n".join(notes), check, "\n".join(extra)]
+    text = "\n".join(p for p in parts if p)
+    end = " · ".join(([via(source, link)] if source else []) + foot)
+    return text + ("\n\n" + end if end else "")
 
 def tags(*words):
     """Tappable hashtags, so members can see every alert about one coin."""
@@ -119,13 +137,30 @@ def tags(*words):
     return " ".join("#" + w for w in clean if w and not w.isdigit())
 
 def keyboard(buttons):
-    return {"inline_keyboard": [[{"text": label, "url": url} for label, url in buttons]]}
+    """Two buttons in each row."""
+    keys = [{"text": label, "url": url} for label, url in buttons]
+    return {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
+
+def share_button():
+    """Lets members forward the channel to a friend in one tap."""
+    channel = os.environ["CHANNEL"]
+    if not channel.startswith("@"):
+        return []
+    query = urllib.parse.urlencode({"url": f"https://t.me/{channel[1:]}",
+                                    "text": "Ton Radar: TON market alerts"})
+    return [("↗️ Share channel", f"https://t.me/share/url?{query}")]
+
+def too_long(text):
+    """Telegram allows only 1024 characters under a picture."""
+    plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+    return len(plain.encode("utf-16-le")) // 2 > 1024
 
 def send(text, chat=None, photo=None, buttons=None, **extra):
     fields = {"chat_id": chat or os.environ["CHANNEL"], "parse_mode": "HTML", **extra}
     if buttons:
-        fields["reply_markup"] = json.dumps(keyboard(buttons))
-    if photo:
+        share = share_button() if chat is None else []
+        fields["reply_markup"] = json.dumps(keyboard(list(buttons) + share))
+    if photo and not too_long(text):
         return tg("sendPhoto", {**fields, "caption": text}, photo)
     return tg("sendMessage", {**fields, "text": text, "disable_web_page_preview": "true"})
 
@@ -143,31 +178,142 @@ def news_mood(text):
             return emoji
     return "📢"
 
-def card(title, name, big, small, up=True):
-    """Picture for an alert. Returns None if pictures are not available."""
+# ---------------- Pictures (white and grey theme) ----------------
+PAGE, PANEL, LINE = (236, 238, 242), (255, 255, 255), (222, 226, 232)
+INK, MUTED, TILE = (17, 24, 39), (107, 114, 128), (244, 246, 248)
+GREEN, RED, BLUE = (22, 163, 74), (220, 38, 38), (0, 136, 204)
+W, H = 1200, 800
+
+def clean(value):
+    """Remove emoji and letters that the picture font cannot draw."""
+    text = "".join(ch for ch in str(value) if ord(ch) < 0x2500).strip()
+    return " ".join(text.split()) or "Token"
+
+def canvas(label, H=800):
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("RGB", (W, H), PAGE)
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([32, 32, W - 32, H - 32], 36, fill=PANEL, outline=LINE, width=2)
+
+    def font(size, bold=True):
+        try:
+            return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size)
+        except OSError:
+            return ImageFont.load_default(size)
+
+    def text(x, y, value, size, colour=INK, bold=True, width=W - 160, right=False):
+        value = clean(value)
+        while d.textlength(value, font=font(size, bold)) > width and size > 20:
+            size -= 2
+        while d.textlength(value, font=font(size, bold)) > width and len(value) > 4:
+            value = value[:-2] + "…"
+        if right:
+            x -= d.textlength(value, font=font(size, bold))
+        d.text((x, y), value, font=font(size, bold), fill=colour)
+
+    # logo: a small radar
+    d.ellipse([80, 74, 136, 130], outline=BLUE, width=4)
+    d.ellipse([95, 89, 121, 115], outline=BLUE, width=3)
+    d.line([108, 102, 128, 82], fill=BLUE, width=4)
+    d.ellipse([102, 96, 114, 108], fill=BLUE)
+    text(156, 82, "TON RADAR", 34, width=400)
+    wide = d.textlength(clean(label), font=font(24))
+    d.rounded_rectangle([W - 128 - wide, 78, W - 80, 126], 24, fill=TILE, outline=LINE, width=2)
+    text(W - 104, 88, label, 24, MUTED, right=True)
+    d.line([80, 160, W - 80, 160], fill=LINE, width=2)
+    text(80, H - 92, f"{datetime.now(timezone.utc):%d %b %Y · %H:%M} UTC", 24, MUTED, False)
+    channel = os.environ.get("CHANNEL", "")
+    if channel.startswith("@"):
+        text(W - 80, H - 92, channel, 24, BLUE, right=True)
+    return img, d, text
+
+def png(img):
+    out = io.BytesIO()
+    img.save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+def chart_line(img, d, series, box):
+    """Price line with a soft fill under it."""
+    from PIL import Image, ImageDraw
+    x0, y0, x1, y1 = box
+    low, high = min(series), max(series)
+    span = (high - low) or 1
+    pts = [(x0 + i * (x1 - x0) / (len(series) - 1), y1 - (v - low) / span * (y1 - y0))
+           for i, v in enumerate(series)]
+    colour = GREEN if series[-1] >= series[0] else RED
+    for k in range(3):
+        y = y0 + k * (y1 - y0) / 2
+        d.line([x0, y, x1, y], fill=LINE, width=1)
+    shade = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(shade).polygon(pts + [(x1, y1), (x0, y1)], fill=colour + (28,))
+    img.paste(Image.alpha_composite(img.convert("RGBA"), shade).convert("RGB"))
+    d.line(pts, fill=colour, width=5, joint="curve")
+    d.ellipse([pts[-1][0] - 8, pts[-1][1] - 8, pts[-1][0] + 8, pts[-1][1] + 8], fill=colour)
+
+def card(label, name, big, caption="", up=None, stats=(), series=None, period=""):
+    """Picture for one alert. Returns None if pictures are not available."""
     try:
-        from PIL import Image, ImageDraw, ImageFont
-        img = Image.new("RGB", (1080, 600), (7, 18, 38))
-        d = ImageDraw.Draw(img)
-        for r in (120, 220, 320):
-            d.ellipse([930 - r, 110 - r, 930 + r, 110 + r], outline=(28, 74, 112), width=3)
-        def text(y, s, size, colour):
-            font = ImageFont.truetype("DejaVuSans-Bold.ttf", size)
-            while d.textlength(s, font=font) > 960 and size > 24:
-                size -= 4
-                font = ImageFont.truetype("DejaVuSans-Bold.ttf", size)
-            d.text((60, y), s, font=font, fill=colour)
-        text(50, "TON RADAR", 40, (56, 189, 248))
-        text(130, title, 36, (148, 163, 184))
-        text(200, name, 80, (236, 254, 255))
-        text(320, big, 140, (74, 222, 128) if up else (248, 113, 113))
-        text(500, small, 40, (203, 213, 225))
-        out = io.BytesIO()
-        img.save(out, "PNG")
-        return out.getvalue()
+        stats = [s for s in stats if s[1]][:3]
+        series = [float(v) for v in (series or []) if v]
+        chart = len(series) > 5
+        height = 940 if chart else 710 if stats else 560
+        img, d, text = canvas(label, height)
+        colour = INK if up is None else GREEN if up else RED
+        text(80, 192, name, 52, width=W - 160)
+        text(80, 264, big, 112, colour)
+        if caption:
+            text(80, 396, caption, 30, MUTED, False)
+        tile_top = height - 250 if stats else height - 120
+        if chart:
+            chart_line(img, d, series, (80, 452, W - 80, tile_top - 28))
+            if period:
+                text(W - 80, 408, period, 22, MUTED, False, right=True)
+        if stats:
+            width = (W - 160 - 20 * (len(stats) - 1)) / len(stats)
+            for i, (title, value) in enumerate(stats):
+                x = 80 + i * (width + 20)
+                d.rounded_rectangle([x, tile_top, x + width, tile_top + 124], 20, fill=TILE)
+                text(x + 24, tile_top + 20, title, 22, MUTED, False, width=width - 48)
+                text(x + 24, tile_top + 60, value, 38, width=width - 48)
+        return png(img)
     except Exception as e:
         print("No picture:", e)
         return None
+
+def list_card(label, heading, rows):
+    """A clean table: rows are (name, value, up)."""
+    try:
+        rows = rows[:6]
+        img, d, text = canvas(label, 390 + 70 * len(rows))
+        text(80, 188, heading, 44)
+        for i, (name, value, up) in enumerate(rows):
+            y = 266 + i * 70
+            d.rounded_rectangle([80, y, W - 80, y + 60], 14, fill=TILE if i % 2 == 0 else PANEL)
+            text(104, y + 12, name, 30, width=700)
+            text(W - 104, y + 12, value, 30, GREEN if up else RED, right=True)
+        return png(img)
+    except Exception as e:
+        print("No picture:", e)
+        return None
+
+def short(value):
+    """1234567 -> $1.23M"""
+    if not value:
+        return ""
+    for size, letter in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if value >= size:
+            return f"${value / size:.3g}{letter}"
+    return f"${value:,.0f}"
+
+def dex_history(address):
+    """Hourly prices of one pool, oldest first. Empty if not available."""
+    try:
+        time.sleep(3)
+        data = get(f"{GT}/pools/{address}/ohlcv/hour?limit=48")
+        return [row[4] for row in reversed(data["data"]["attributes"]["ohlcv_list"])]
+    except Exception as e:
+        print("No price history:", e)
+        return []
 
 def post(text, photo=None, buttons=None, quiet=False):
     """Post an automatic alert, within the limits."""
@@ -178,7 +324,7 @@ def post(text, photo=None, buttons=None, quiet=False):
     if posted >= MAX_PER_RUN or state["day_count"] >= MAX_PER_DAY:
         return False
     extra = {"disable_notification": "true"} if quiet else {}
-    stamp = f"\n🕒 {datetime.now(timezone.utc):%d %b %H:%M} UTC"
+    stamp = f"\n<i>🕒 {datetime.now(timezone.utc):%d %b · %H:%M} UTC</i>"
     send(text + stamp, photo=photo, buttons=buttons, **extra)
     posted += 1
     state["day_count"] += 1
@@ -216,6 +362,25 @@ def delete_post(link, reply_to):
     except RuntimeError as e:
         send(esc(f"Could not delete: {e}"[:300]), chat=reply_to)
 
+def welcome(reply_to):
+    """/welcome posts the channel introduction and pins it."""
+    text = message("👋 Welcome to Ton Radar",
+                   "🚀 Coin moves and DEX spikes", "🐋 Big transfers",
+                   "🎨 Gifts, NFTs and DeFi", "📰 TON and world news",
+                   "ℹ️ Alerts are automatic and can be late. Tap #tags to see past alerts.",
+                   "⚠️ We never ask for your wallet phrase or money.")
+    picture = card("WELCOME", "TON market alerts", "All in one",
+                   "Gram · Jettons · DEX · Whales · NFTs · News")
+    sent = send(text, photo=picture)
+    try:
+        tg("pinChatMessage", {"chat_id": os.environ["CHANNEL"],
+                              "message_id": sent["result"]["message_id"],
+                              "disable_notification": "true"})
+        send("📌 Welcome posted and pinned", chat=reply_to)
+    except (RuntimeError, KeyError) as e:
+        print("Pin failed:", e)
+        send("Welcome posted. Please pin it yourself.", chat=reply_to)
+
 def approvals():
     """Read your button presses, and answer /start with your ID."""
     updates = tg("getUpdates", {"offset": state.get("offset", 0)}).get("result", [])
@@ -227,6 +392,8 @@ def approvals():
         words = message.get("text", "").split()
         if words[:1] == ["/delete"] and str(message["from"]["id"]) == OWNER:
             delete_post(words[1] if len(words) > 1 else "", message["chat"]["id"])
+        if words[:1] == ["/welcome"] and str(message["from"]["id"]) == OWNER:
+            welcome(message["chat"]["id"])
         click = u.get("callback_query")
         if not click or str(click["from"]["id"]) != OWNER:
             continue
@@ -264,7 +431,8 @@ def ton_only_ids():
 def coin_rows():
     allowed = ton_only_ids()
     rows = cg("/coins/markets", vs_currency="usd", category="ton-ecosystem",
-              order="market_cap_desc", per_page=250, price_change_percentage="1h")
+              order="market_cap_desc", per_page=250, price_change_percentage="1h",
+              sparkline="true")
     bad = ("staked", "wrapped", "bridged", "usd")
     return [c for c in rows if c["id"] in allowed and c.get("current_price")
             and not any(w in c["name"].lower() for w in bad)]
@@ -319,7 +487,10 @@ def coins():
         if when and now - datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp() < 3600:
             if now - ath_sent.get(cid, 0) > 86400 and post(
                     message(f"🏆 ${esc(sym)} new all-time high", f"{esc(name)} · ${money(c['ath'])}",
-                            source="cg"), buttons=chart):
+                            source="cg"),
+                    card("ALL-TIME HIGH", f"{name}  ${sym}", f"${money(c['ath'])}", "Highest price so far",
+                         True, series=(c.get("sparkline_in_7d") or {}).get("price"), period="Last 7 days"),
+                    chart):
                 ath_sent[cid] = now
         change = c.get("price_change_percentage_1h_in_currency")
         if change is None or abs(change) < MOVE_1H or now - sent.get(cid, 0) < 3600:
@@ -335,8 +506,11 @@ def coins():
         if abs(change) >= SUSPECT_MOVE:
             ok = draft("⚠️ Very big move, please check before posting\n\n" + text, chart)
         else:
-            ok = post(text, card("MOVE IN 1 HOUR", f"{name} ${sym}", f"{change:+.1f}%",
-                                 f"Price ${money(price)}", up), chart)
+            ok = post(text, card("1 HOUR MOVE", f"{name}  ${sym}", f"{change:+.1f}%",
+                                 "Change in the last hour", up,
+                                 (("Price", f"${money(price)}"), ("Market cap", short(cap)),
+                                  ("24h volume", short(vol))),
+                                 (c.get("sparkline_in_7d") or {}).get("price"), "Last 7 days"), chart)
         if ok:
             sent[cid] = now
 
@@ -349,7 +523,9 @@ def round_levels(price, chart):
     up = level > old
     mark = (level if up else level + 1) * GRAM_STEP
     if post(message(f"{'💎🚀' if up else '💎📉'} Gram {'breaks above' if up else 'falls below'} ${mark:.2f}",
-                    f"Now ${money(price)}", source="cg"), buttons=chart):
+                    f"Now ${money(price)}", source="cg"),
+            card("PRICE LEVEL", "Gram", f"${mark:.2f}", "Broke above" if up else "Fell below", up,
+                 (("Price now", f"${money(price)}"),)), chart):
         state["level_time"] = now
 
 # ---------------- Token safety check ----------------
@@ -415,7 +591,11 @@ def follow_up():
                             "Price change since our alert",
                             f"Then ${money(item['price'])} · Now ${money(price)}",
                             tags(item["symbol"], "followup"), source="gt", link=link),
-                    buttons=[("📈 Chart", link)]):
+                    card("24H FOLLOW-UP", f"${item['symbol']}", f"{change:+.0f}%",
+                         "Change since our alert", change >= 0,
+                         (("Then", f"${money(item['price'])}"), ("Now", f"${money(price)}")),
+                         dex_history(item["address"]), "Last 48 hours"),
+                    [("📈 Chart", link)]):
                 sent_now += 1
                 continue
         except Exception as e:
@@ -483,13 +663,16 @@ def dex():
         if old >= LIQ_MIN and liq <= old * (1 - LIQ_DROP):
             post(message(f"💧🚨 ${symbol} liquidity removed", f"Pool ${old:,.0f} → ${liq:,.0f}",
                          "ℹ️ Money was taken out or the price fell hard. Selling may get hard.",
-                         "⚠️ Possible scam sign", *details, source="gt", link=pool_page), buttons=links)
+                         "⚠️ Possible scam sign", *details, source="gt", link=pool_page),
+                 card("LIQUIDITY ALERT", name, f"-{(1 - liq / old) * 100:.0f}%", "Pool money went down",
+                      False, (("Before", short(old)), ("Now", short(liq) or "$0"))), links)
 
         if old >= LIQ_MIN and liq >= old * (1 + LIQ_ADD):
             post(message(f"💧➕ ${symbol} pool money up", f"Pool ${old:,.0f} → ${liq:,.0f}",
                          "ℹ️ Money was added or the price rose. This is not a safety guarantee.",
                          *details, tags(name.split(" / ")[0], "liquidity"), source="gt", link=pool_page),
-                 buttons=links, quiet=True)
+                 card("POOL UPDATE", name, f"+{(liq / old - 1) * 100:.0f}%", "Pool money went up",
+                      True, (("Before", short(old)), ("Now", short(liq)))), links, quiet=True)
 
         token_id = p["relationships"]["base_token"]["data"]["id"]
         today = f"{datetime.now(timezone.utc):%Y-%m-%d}"
@@ -504,7 +687,9 @@ def dex():
                             f"Traded: ${volume:,.0f} · Pool money: ${liq:,.0f}",
                             "⚠️ Very high risk. New coins often crash.", *details,
                             safety(contract), tags(name.split(" / ")[0], "newpool"),
-                            source="gt", link=pool_page), buttons=links):
+                            source="gt", link=pool_page),
+                    card("NEW POOL", name, f"{age / 3600:.0f}h old", "Very high risk", None,
+                         (("Traded 24h", short(volume)), ("Pool money", short(liq)))), links):
                 radar["count"] += 1
                 radar["seen"] = (radar["seen"] + [token_id])[-200:]
 
@@ -519,7 +704,9 @@ def dex():
             if post(message(f"📊🔥 ${symbol} volume spike", f"${hour:,.0f} traded in 1 hour",
                             "ℹ️ Much busier than usual. It can mean buying or selling.",
                             *details, tags(name.split(" / ")[0], "volume"),
-                            source="gt", link=pool_page), buttons=links, quiet=True):
+                            source="gt", link=pool_page),
+                    card("VOLUME SPIKE", name, short(hour), "Traded in 1 hour", None,
+                         (("Traded 24h", short(volume)), ("Pool money", short(liq)))), links, quiet=True):
                 sent[key] = {"time": now}
 
         # 2x / 3x / 5x
@@ -537,7 +724,10 @@ def dex():
                         "ℹ️ Price rose fast. It can fall just as fast.", warning, single,
                         *details, safety(contract), tags(name.split(" / ")[0], "spike"),
                         source="gt", link=pool_page),
-                card("DEX SPIKE IN 24 HOURS", name, f"+{change:.0f}%", warning.replace("⚠️ ", "")),
+                card("DEX SPIKE · 24H", name, f"+{change:.0f}%", warning.replace("⚠️ ", ""), True,
+                     (("Traded 24h", short(volume)), ("Pool money", short(liq)),
+                      ("Price", f"${money(price_now)}" if price_now else "")),
+                     dex_history(address), "Last 48 hours"),
                 links):
             sent[token] = {"level": level[0], "time": now}
             if price_now:
@@ -600,7 +790,9 @@ def whales():
                         f"To: {who(m.get('destination'))}",
                         "ℹ️ Money moved between wallets. This alone does not mean buying or selling.",
                         "⛓ Seen on the blockchain", f"Tx hash: <code>{tx}</code>", tags("whale")),
-                buttons=[("🔍 View transaction", f"https://tonviewer.com/transaction/{tx}")]):
+                card("WHALE TRANSFER", "Gram (TON)", f"{gram:,.0f}", "GRAM moved between wallets", None,
+                     (("Worth about", short(gram * price)),)),
+                [("🔍 View transaction", f"https://tonviewer.com/transaction/{tx}")]):
             done.append(m["hash"])
     state["whale_time"], state["whale_ids"] = int(now) - 60, done[-200:]
 
@@ -656,7 +848,9 @@ def coin_whales():
                         "ℹ️ Coins moved between wallets. This alone does not mean buying or selling.",
                         "⛓ Seen on the blockchain", f"Tx hash: <code>{tx}</code>",
                         tags(coin["sym"], "whale")),
-                buttons=[("🔍 View transaction", f"https://tonviewer.com/transaction/{tx}")]):
+                card("WHALE TRANSFER", f"${coin['sym']}", f"{amount:,.0f}", "Coins moved between wallets",
+                     None, (("Worth about", short(usd)),)),
+                [("🔍 View transaction", f"https://tonviewer.com/transaction/{tx}")]):
             done.append(t["transaction_hash"])
     state["jw_time"], state["jw_ids"] = int(now) - 60, done[-200:]
     if failures and len(failures) == len(coins_[:25]):
@@ -794,7 +988,10 @@ def movers():
     up = sorted([m for m in fresh if m[0] >= MOVERS_MIN], reverse=True)[:3]
     down = sorted([m for m in fresh if m[0] <= -MOVERS_MIN])[:3]
     rows_ = [f'{mood(c)} <a href="{link}">${esc(sym)}</a> <b>{c:+.1f}%</b>' for c, sym, link in up + down]
-    if rows_ and not post(message("🏁 Top movers · 24h", *rows_, tags("movers"), source="cg"), quiet=True):
+    picture = list_card("DAILY RECAP", "Top movers in 24 hours",
+                        [(f"${sym}", f"{c:+.1f}%", c > 0) for c, sym, _ in up + down]) if rows_ else None
+    if rows_ and not post(message("🏁 Top movers · 24h", *rows_, tags("movers"), source="cg"),
+                          picture, quiet=True):
         return
     state["movers_time"] = now
 
@@ -842,7 +1039,9 @@ def gifts():
         rows_ = [f'{mood(c)} <a href="https://fragment.com/gifts/{esc(n)}">{esc(n)}</a> '
                  f'<b>{c:+.0f}%</b> · {o:g} → {w:g} GRAM' for c, n, o, w in top]
         post(message("🎁 Gift floor movers · 1d", *rows_,
-                     "ℹ️ Floor = cheapest listed price.", tags("gifts"), source="gf"), quiet=True)
+                     "ℹ️ Floor = cheapest listed price.", tags("gifts"), source="gf"),
+             list_card("TELEGRAM GIFTS", "Floor price movers in 1 day",
+                       [(n, f"{c:+.0f}%", c > 0) for c, n, o, w in top]), quiet=True)
     state["gift_day"] = days[1]
 
 def nfts():
@@ -874,7 +1073,9 @@ def nfts():
     if top:
         rows_ = [f"{mood(c)} {esc(n)} <b>{c:+.0f}%</b> · floor {f:g} GRAM" for c, n, f in top]
         post(message("🖼 NFT floor movers · 1d", *rows_,
-                     "ℹ️ Floor = cheapest listed price.", tags("NFT"), source="cg"), quiet=True)
+                     "ℹ️ Floor = cheapest listed price.", tags("NFT"), source="cg"),
+             list_card("TON NFTS", "Floor price movers in 1 day",
+                       [(n, f"{c:+.0f}%", c > 0) for c, n, f in top]), quiet=True)
     return f"{len(ids[:NFT_MAX])} TON collections checked"
 
 # ---------------- Main ----------------
@@ -914,7 +1115,13 @@ def main():
     print("Posted", posted, "alerts")
     if test:
         note = "" if OWNER else "\nNews is off until you add OWNER_ID."
-        send("Ton Radar check\n" + "\n".join(report) + note)
+        target = OWNER or None
+        send("Ton Radar check\n" + "\n".join(report) + note, chat=target)
+        sample = card("SAMPLE", "Design preview", "+12.4%", "Sample numbers, not real market data", True,
+                      (("Price", "$1.23"), ("Market cap", "$45M"), ("24h volume", "$2.1M")),
+                      [1, 1.02, 0.99, 1.05, 1.04, 1.1, 1.08, 1.15, 1.13, 1.23], "Sample")
+        if sample:
+            send("🎨 Design preview (sample only)", chat=target, photo=sample)
     elif failed and OWNER and now - state.get("warned", 0) > 6 * 3600:
         send("⚠️ Ton Radar problem: " + ", ".join(failed) + " failed. Check GitHub Actions.", chat=OWNER)
         state["warned"] = now
