@@ -13,6 +13,8 @@ DEX_LIQ, DEX_VOL, DEX_TRADES, DEX_AGE_DAYS = 5_000, 25_000, 200, 1
 TINY_POOL = 25_000
 SPIKE_TIMES, SPIKE_MIN = 5, 20_000      # 1h volume vs average hour
 LIQ_DROP, LIQ_MIN = 0.5, 20_000         # half the pool removed
+LIQ_ADD = 0.75                          # pool money up by 75%
+JETTON_WHALE_USD = 50_000               # big transfer of a tracked coin
 WHALE_USD = 500_000
 TVL_MOVE, DEXVOL_MOVE = 10, 50          # DeFi, % in 1 day
 GIFT_MOVE, GIFT_MIN_LOTS = 15, 20
@@ -269,6 +271,9 @@ def coins():
         contract = state.get("addr", {}).get(cid)
         if contract:
             chart.append(("🔍 Token", f"https://tonviewer.com/{contract}"))
+        if contract and cid != "the-open-network":
+            state.setdefault("jettons", {})[cid] = {"sym": sym, "price": price, "addr": contract,
+                                                    "cap": c.get("market_cap") or 0, "seen": now}
         if cid == "the-open-network":
             state["gram_price"] = price
             round_levels(price, chart)
@@ -320,12 +325,15 @@ def safety(contract):
         master = master["jetton_masters"][0]
         supply = int(master["total_supply"])
         time.sleep(1.1)
-        query = urllib.parse.urlencode({"jetton_address": contract, "sort": "desc", "limit": 10})
+        query = urllib.parse.urlencode({"jetton_address": contract, "sort": "desc", "limit": 1000,
+                                        "exclude_zero_balance": "true"})
         wallets = get(f"{TC}/jetton/wallets?{query}", key)["jetton_wallets"]
-        top = sum(int(w["balance"]) for w in wallets) / supply * 100
+        top = sum(int(w["balance"]) for w in wallets[:10]) / supply * 100
+        holders = "1,000+" if len(wallets) >= 1000 else f"{len(wallets):,}"
         mint = "Yes ⚠️" if master["mintable"] else "No ✅"
         share = f"{top:.0f}%" + (" ⚠️" if top >= 50 else "")
         return ("🛡 <b>Token check</b>\n"
+                f"Holders: {holders}\n"
                 f"Can more coins be created: {mint}\n"
                 f"Top 10 holders own: {share} (may include DEX pools)")
     except Exception as e:
@@ -416,8 +424,14 @@ def dex():
         old = seen.get(address, 0)
         if old >= LIQ_MIN and liq <= old * (1 - LIQ_DROP):
             post(message(f"💧🚨 ${symbol} liquidity removed", f"Pool ${old:,.0f} → ${liq:,.0f}",
-                         "ℹ️ Much of the money for trading left this pool. Selling may get hard.",
+                         "ℹ️ Money was taken out or the price fell hard. Selling may get hard.",
                          "⚠️ Possible scam sign", *details, source="gt", link=pool_page), buttons=links)
+
+        if old >= LIQ_MIN and liq >= old * (1 + LIQ_ADD):
+            post(message(f"💧➕ ${symbol} pool money up", f"Pool ${old:,.0f} → ${liq:,.0f}",
+                         "ℹ️ Money was added or the price rose. This is not a safety guarantee.",
+                         *details, tags(name.split(" / ")[0], "liquidity"), source="gt", link=pool_page),
+                 buttons=links, quiet=True)
 
         token_id = p["relationships"]["base_token"]["data"]["id"]
         today = f"{datetime.now(timezone.utc):%Y-%m-%d}"
@@ -531,6 +545,64 @@ def whales():
                 buttons=[("🔍 View transaction", f"https://tonviewer.com/transaction/{tx}")]):
             done.append(m["hash"])
     state["whale_time"], state["whale_ids"] = int(now) - 60, done[-200:]
+
+def coin_whales():
+    """Big transfers of the coins we track."""
+    start = int(max(state.get("jw_time", now - 900), now - 1800))
+    done = state.get("jw_ids", [])
+    found, failures = [], []
+    coins_ = [c for c in state.get("jettons", {}).values() if now - c["seen"] < 86400]
+    for coin in coins_[:25]:
+        time.sleep(1.1)
+        query = urllib.parse.urlencode({"jetton_master": coin["addr"], "start_utime": start,
+                                        "limit": 1000, "sort": "desc"})
+        try:
+            data = get(f"{TC}/jetton/transfers?{query}", {"X-API-Key": os.environ["TONCENTER_KEY"]})
+        except Exception as e:
+            failures.append(f"{coin['sym']}: {e}")
+            continue
+        decimals = 9                       # the TON token standard's default
+        for info in data.get("metadata", {}).values():
+            for token in info.get("token_info", []):
+                if token.get("type") == "jetton_masters":
+                    decimals = int((token.get("extra") or {}).get("decimals", 9))
+        for t in data.get("jetton_transfers", []):
+            amount = int(t["amount"]) / 10 ** decimals
+            usd = amount * coin["price"]
+            if (usd >= JETTON_WHALE_USD and not t.get("transaction_aborted")
+                    and not (coin["cap"] and usd > coin["cap"])    # impossible size: bad data
+                    and t.get("source") != t.get("destination")
+                    and t["transaction_hash"] not in done):
+                found.append((usd, amount, coin, t, data.get("address_book", {})))
+
+    def who(address, book):
+        info = book.get(address) or {}
+        friendly = info.get("user_friendly") or address or "?"
+        label = info.get("domain") or f"{friendly[:6]}…{friendly[-6:]}"
+        return f'<a href="https://tonviewer.com/{esc(friendly)}">{esc(label)}</a>'
+
+    amounts = set()
+    for usd, amount, coin, t, book in sorted(found, key=lambda x: -x[0]):
+        if len(amounts) >= 2:
+            break
+        key = (coin["sym"], round(amount))
+        if key in amounts:
+            done.append(t["transaction_hash"])
+            continue
+        amounts.add(key)
+        tx = base64.b64decode(t["transaction_hash"]).hex()
+        if post(message(f"🐳 Big transfer: {amount:,.0f} ${esc(coin['sym'])}",
+                        f"Worth about ${usd:,.0f}",
+                        f"From: {who(t.get('source'), book)}",
+                        f"To: {who(t.get('destination'), book)}",
+                        "ℹ️ Coins moved between wallets. This alone does not mean buying or selling.",
+                        f"Tx hash: <code>{tx}</code>", tags(coin["sym"], "whale")),
+                buttons=[("🔍 View transaction", f"https://tonviewer.com/transaction/{tx}")]):
+            done.append(t["transaction_hash"])
+    state["jw_time"], state["jw_ids"] = int(now) - 60, done[-200:]
+    if failures and len(failures) == len(coins_[:25]):
+        raise RuntimeError(failures[0])
+    return f"{len(coins_[:25])} coins checked"
 
 def network():
     data = get(f"{TC}/masterchainInfo", {"X-API-Key": os.environ["TONCENTER_KEY"]})
@@ -669,7 +741,7 @@ def main():
             state.update(json.load(f))
     test = os.environ.get("TEST") == "true"
     report, failed = [], []
-    for job in (approvals, coins, dex, whales, network, news, defi, gifts, nfts, follow_up):
+    for job in (approvals, coins, dex, whales, coin_whales, network, news, defi, gifts, nfts, follow_up):
         try:
             note_ = job()
             report.append(f"✅ {job.__name__}" + (f" ({note_})" if note_ else ""))
