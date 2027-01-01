@@ -28,7 +28,7 @@ jobs:
           TONCENTER_KEY: ${{ secrets.TONCENTER_KEY }}
           OWNER_ID: ${{ secrets.OWNER_ID }}
           TONAPI_KEY: ${{ secrets.TONAPI_KEY }}
-                    CHANNEL: "@TonRadarOfficialAlerts"
+          CHANNEL: "@TonRadarOfficialAlerts"
           TEST: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
       - if: always()
         run: |
