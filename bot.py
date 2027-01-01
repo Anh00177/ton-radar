@@ -25,9 +25,11 @@ NFT_MOVE, NFT_MAX = 15, 20              # NFT floor % in 1 day, collections chec
 # TON projects come first. False = every post, True = only TON related
 NEWS_CHANNELS = {"toncoin": False, "tonblockchain": False,
                  "dedust": False, "stonfidex": False, "getgems": False, "tonfish_tg": False,
+                 "getgems_io": False, "fragment": False,
                  "durov": True, "telegram": True, "binance_announcements": True}
 PROJECTS = {"toncoin": "Gram / TON", "tonblockchain": "TON Blockchain", "dedust": "DeDust",
-            "stonfidex": "STON.fi", "getgems": "Getgems", "tonfish_tg": "TON FISH"}
+            "stonfidex": "STON.fi", "getgems": "Getgems", "tonfish_tg": "TON FISH",
+            "getgems_io": "Getgems", "fragment": "Fragment"}
 NEWS_WORDS = r"\b(TON|Toncoin|Gram|GRAM|Stars|gifts?|stickers?|NFTs?|wallet|crypto|blockchain)\b"
 LISTING_WORDS = r"\b(TON|Toncoin|GRAM|Gram|DOGS|CATI|HMSTR|Notcoin)\b"
 STATE = "state.json"
@@ -38,8 +40,9 @@ MEDIA_FEEDS = {"Cointelegraph": "https://cointelegraph.com/rss",
                "Decrypt": "https://decrypt.co/feed",
                "The Block": "https://www.theblock.co/rss.xml"}
 MEDIA_WORDS = r"\b(Toncoin|TON|Gram|Telegram|The Open Network)\b"
-BOARD_EVERY = 18 * 60       # live top 10 board: update about every 20 minutes
-LIVE_URL = "https://anh00177.github.io/ton-radar/"   # second-by-second price page (index.html)
+SALE_USD = 1_000            # username sale alert from this price
+# Telegram usernames collection, from Tonkeeper's TON Assets list
+USERNAMES = "0:80d78a35f955a14b679faa887ff4cd5bfc0f43b4a4eea2a7e6927f3701b273c2"
 WORLD_PER_DAY = 3          # big world events, at most this many drafts a day
 WORLD_FEEDS = {"BBC World": "https://feeds.bbci.co.uk/news/world/rss.xml",
                "BBC Business": "https://feeds.bbci.co.uk/news/business/rss.xml",
@@ -146,14 +149,19 @@ def keyboard(buttons):
     keys = [{"text": label, "url": url} for label, url in buttons]
     return {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
 
-def share_button():
-    """Lets members forward the channel to a friend in one tap."""
+def add_share(result, buttons):
+    """Adds a button that forwards this exact post, with a link back to the channel."""
     channel = os.environ["CHANNEL"]
-    if not channel.startswith("@"):
-        return []
-    query = urllib.parse.urlencode({"url": f"https://t.me/{channel[1:]}",
-                                    "text": "Ton Radar: TON market alerts"})
-    return [("↗️ Share channel", f"https://t.me/share/url?{query}")]
+    mid = (result or {}).get("result", {}).get("message_id")
+    if not mid or not channel.startswith("@"):
+        return
+    link = "https://t.me/share/url?" + urllib.parse.urlencode({"url": f"https://t.me/{channel[1:]}/{mid}"})
+    try:
+        tg("editMessageReplyMarkup", {"chat_id": channel, "message_id": mid,
+                                      "reply_markup": json.dumps(keyboard(list(buttons or []) +
+                                                                          [("\u2197\ufe0f Share", link)]))})
+    except RuntimeError as e:
+        print("Share button not added:", e)
 
 def too_long(text):
     """Telegram allows only 1024 characters under a picture."""
@@ -163,11 +171,14 @@ def too_long(text):
 def send(text, chat=None, photo=None, buttons=None, **extra):
     fields = {"chat_id": chat or os.environ["CHANNEL"], "parse_mode": "HTML", **extra}
     if buttons:
-        share = share_button() if chat is None else []
-        fields["reply_markup"] = json.dumps(keyboard(list(buttons) + share))
+        fields["reply_markup"] = json.dumps(keyboard(buttons))
     if photo and not too_long(text):
-        return tg("sendPhoto", {**fields, "caption": text}, photo)
-    return tg("sendMessage", {**fields, "text": text, "disable_web_page_preview": "true"})
+        result = tg("sendPhoto", {**fields, "caption": text}, photo)
+    else:
+        result = tg("sendMessage", {**fields, "text": text, "disable_web_page_preview": "true"})
+    if chat is None:
+        add_share(result, buttons)
+    return result
 
 def mood(change):
     size = abs(change)
@@ -370,7 +381,7 @@ def delete_post(link, reply_to):
 def welcome(reply_to):
     """/welcome posts the channel introduction and pins it."""
     text = message("👋 Welcome to Ton Radar",
-                   "📊 Live top 10 price board", "🚀 Coin moves and DEX spikes", "🐋 Big transfers",
+                   "🚀 Coin moves and DEX spikes", "🐋 Big transfers",
                    "🎨 Gifts, NFTs and DeFi", "📰 TON and world news",
                    "ℹ️ Alerts are automatic and can be late. Tap #tags to see past alerts.",
                    "⚠️ We never ask for your wallet phrase or money.")
@@ -708,7 +719,14 @@ def dex():
         contract = base_id.split("_", 1)[-1]
         exchange = ((p["relationships"].get("dex") or {}).get("data") or {}).get("id", "")
         price_now = number(a, "base_token_price_usd")
-        details = [f"DEX: {esc(exchange)}" if exchange else "",
+        moves = a.get("price_change_percentage") or {}
+        buys, sells = number(a, "transactions", "h24", "buys"), number(a, "transactions", "h24", "sells")
+        activity = []
+        if moves.get("h1") is not None and moves.get("h6") is not None:
+            activity.append(f"Change 1h: {float(moves['h1']):+.0f}% · 6h: {float(moves['h6']):+.0f}%")
+        if buys or sells:
+            activity.append(f"Buys / sells 24h: {buys:,.0f} / {sells:,.0f}")
+        details = [*activity, f"DEX: {esc(exchange)}" if exchange else "",
                    f"Price: ${money(price_now)}" if price_now else "",
                    f"Contract: <code>{esc(contract)}</code>"]
         links = [("📈 Chart", pool_page),
@@ -1143,20 +1161,9 @@ def nfts():
                        [(n, f"{c:+.0f}%", c > 0) for c, n, f in top]), quiet=True)
     return f"{len(ids[:NFT_MAX])} TON collections checked"
 
-# ---------------- Live top 10 board ----------------
-STABLE = {"usdt", "usdc", "usds", "dai", "usde", "susde", "fdusd", "pyusd", "tusd", "usd1", "usdtb",
-          "usdd", "rlusd", "usdg", "buidl", "usdf", "usdy", "wbtc", "weth", "steth", "wsteth",
-          "weeth", "wbeth", "cbbtc", "wbt", "xaut", "paxg"}
-
-def price_text(value):
-    if value >= 1000:
-        return f"${value:,.0f}"
-    if value >= 1:
-        return f"${value:,.2f}"
-    return f"${value:.4g}" if value >= 0.0001 else f"${money(value)}"
-
+# ---------------- Your own coin list (FishPad and others) ----------------
 def watch_command(words, reply_to):
-    """/add EQ... puts a coin on the board, /remove EQ... takes it off."""
+    """/add EQ... watches a coin, /remove EQ... stops."""
     watch = state.setdefault("watch", [])
     try:
         address = words[1]
@@ -1168,94 +1175,108 @@ def watch_command(words, reply_to):
         return
     watch[:] = [a for a in watch if raw_address(a) != raw]
     if words[0] == "/add":
-        if len(watch) >= 8:
-            send("The list is full (8 coins). Remove one first.", chat=reply_to)
+        if len(watch) >= 20:
+            send("The list is full (20 coins). Remove one first.", chat=reply_to)
             return
         watch.append(address)
-    if state.get("board"):
-        state["board"]["time"] = 0          # refresh the board now
     send(f"Watch list: {len(watch)} coins", chat=reply_to)
 
-def watch_lines():
+def watch_coins():
+    """Alert when a coin on your list moves fast."""
     watch = state.get("watch", [])
     if not watch:
-        return []
-    try:
-        pairs = get("https://api.dexscreener.com/tokens/v1/ton/" + ",".join(watch))
-        best = {}
-        for pair in pairs:
-            key = raw_address(pair["baseToken"]["address"])
-            size = (pair.get("liquidity") or {}).get("usd") or 0
-            if pair.get("priceUsd") and size >= best.get(key, (-1,))[0]:
-                best[key] = (size, pair)
-        lines = []
-        for address in watch:
-            if raw_address(address) not in best:
-                continue
-            pair = best[raw_address(address)][1]
-            change = (pair.get("priceChange") or {}).get("h24")
-            link = f"https://dexscreener.com/ton/{pair['pairAddress']}"
-            lines.append(f'<a href="{link}">${esc(pair["baseToken"]["symbol"][:10])}</a> '
-                         f'{price_text(float(pair["priceUsd"]))}'
-                         + (f" ({float(change):+.1f}%)" if change is not None else ""))
-        return lines
-    except Exception as e:
-        print("Watch list failed:", e)
-        return []
-
-def board():
-    """One pinned post that is edited again and again."""
-    channel = os.environ["CHANNEL"]
-    old = state.get("board")
-    if old and old["channel"] != channel:
-        old = None
-    if old and now - old["time"] < BOARD_EVERY:
         return
-    rows_ = cg("/coins/markets", vs_currency="usd", order="market_cap_desc", per_page=30)
-    top = [c for c in rows_ if c.get("current_price") and c["symbol"].lower() not in STABLE
-           and not any(w in c["name"].lower() for w in ("wrapped", "staked", "bridged"))][:10]
-    if not top:
-        raise RuntimeError("CoinGecko gave no data")
-    lines = []
-    for i, c in enumerate(top, 1):
-        change = c.get("price_change_percentage_24h") or 0
-        lines.append(f"{i:>2} {c['symbol'].upper()[:5]:<5} {price_text(c['current_price']):>9} "
-                     f"{change:>+6.1f}%")
-    gram = state.get("gram", {})
-    ton = ""
-    if state.get("gram_price"):
-        ton = f"💎 Gram <b>{price_text(state['gram_price'])}</b>"
-        if gram.get("change") is not None:
-            ton += f" ({gram['change']:+.1f}%)"
-        if gram.get("rank"):
-            ton += f" · Rank #{gram['rank']}"
-    watched = watch_lines()
-    text = "\n".join(p for p in [
-        "📊 <b>Top 10 · 24h</b>",
-        "<pre>" + esc("\n".join(lines)) + "</pre>",
-        ton,
-        "<blockquote>🎣 <b>Watch list</b>\n" + "\n".join(watched) + "</blockquote>" if watched else "",
-        f"<i>🕒 {datetime.now(timezone.utc):%d %b · %H:%M} UTC</i> · " + via("cg")] if p)
-    buttons = [("⚡ Live prices", LIVE_URL)]
+    wanted = {raw_address(a) for a in watch}
+    best = {}
+    for pair in get("https://api.dexscreener.com/tokens/v1/ton/" + ",".join(watch)):
+        key = raw_address(pair["baseToken"]["address"])
+        size = (pair.get("liquidity") or {}).get("usd") or 0
+        if key in wanted and pair.get("priceUsd") and size >= best.get(key, (-1,))[0]:
+            best[key] = (size, pair)
+    sent = state.setdefault("watch_sent", {})
+    for key, (size, pair) in best.items():
+        moves = pair.get("priceChange") or {}
+        change = float(moves.get("h1") or 0)
+        if abs(change) < MOVE_1H or size < DEX_LIQ or now - sent.get(key, 0) < 3 * 3600:
+            continue
+        symbol = pair["baseToken"]["symbol"][:12]
+        trades = (pair.get("txns") or {}).get("h1") or {}
+        link = f"https://dexscreener.com/ton/{pair['pairAddress']}"
+        price = float(pair["priceUsd"])
+        if post(message(f"{mood(change)} ${esc(symbol)} {change:+.1f}% · 1h",
+                        f"Price: ${money(price)}",
+                        f"Buys / sells 1h: {trades.get('buys', 0)} / {trades.get('sells', 0)}",
+                        f"Pool money: {short(size)}",
+                        "⚠️ High risk",
+                        f"Contract: <code>{esc(pair['baseToken']['address'])}</code>",
+                        tags(symbol), link=link),
+                card("WATCHED COIN", f"${symbol}", f"{change:+.1f}%", "Change in the last hour", change > 0,
+                     (("Price", f"${money(price)}"), ("Pool money", short(size)))),
+                [("📈 Chart", link)]):
+            sent[key] = now
+
+# ---------------- Big username sales ----------------
+def gram_sale(event):
+    """(amount, action) of a purchase paid in GRAM/TON, else None."""
+    for action in event.get("actions", []):
+        deal = action.get("NftPurchase")
+        if action.get("type") != "NftPurchase" or action.get("status") != "ok" or not deal:
+            continue
+        amount = deal.get("amount") or {}
+        if str(amount.get("token_name", "")).upper() in ("TON", "GRAM"):
+            return int(amount["value"]) / 1e9, deal
+
+def username_sales():
+    price = state.get("gram_price")
+    if not price:
+        return
+    start = int(max(state.get("sale_time", now - 900), now - 1800))
+    query = urllib.parse.urlencode({"collection_address": USERNAMES, "start_utime": start,
+                                    "limit": 100, "sort": "desc"})
+    data = get(f"{TC}/nft/transfers?{query}", {"X-API-Key": os.environ["TONCENTER_KEY"]})
+    key = os.environ.get("TONAPI_KEY", "").strip()
+    headers = {"Authorization": f"Bearer {key}"} if key else None
+    done = state.get("sale_ids", [])
+    sales, errors, checked = [], [], 0
+    for t in data.get("nft_transfers", []):
+        if checked >= 10 or len(errors) >= 2:
+            break
+        if t.get("transaction_aborted") or t["transaction_hash"] in done:
+            continue
+        tx = base64.b64decode(t["transaction_hash"]).hex()
+        time.sleep(1.1 if key else 4)
+        checked += 1
+        try:
+            found = gram_sale(get(f"https://tonapi.io/v2/events/{tx}", headers))
+        except Exception as e:
+            errors.append(str(e))
+            continue
+        done.append(t["transaction_hash"])
+        if found and found[0] * price >= SALE_USD:
+            sales.append((found[0], found[1], tx))
+    for gram, deal, tx in sorted(sales, key=lambda x: -x[0])[:2]:
+        nft = deal.get("nft") or {}
+        name = (nft.get("metadata") or {}).get("name") or nft.get("dns") or "Telegram username"
+        link = f"https://tonviewer.com/transaction/{tx}"
+        post(message(f"💎 Username sold: {esc(name[:40])}",
+                     f"Price: {gram:,.0f} GRAM", f"Worth about ${gram * price:,.0f}",
+                     "⛓ Seen on the blockchain", f"Tx hash: <code>{tx}</code>", tags("username", "sale")),
+             card("USERNAME SALE", name, f"{gram:,.0f}", "GRAM", None,
+                  (("Worth about", short(gram * price)),)),
+             [("🔍 View transaction", link)])
+    state["sale_time"], state["sale_ids"] = int(now) - 60, done[-200:]
+    if errors:
+        raise RuntimeError("TonAPI: " + errors[0])
+    return f"{checked} transfers checked"
+
+def remove_board():
+    """Deletes the old price board once."""
+    old = state.pop("board", None)
     if old:
         try:
-            tg("editMessageText", {"chat_id": channel, "message_id": old["id"], "text": text,
-                                   "parse_mode": "HTML", "disable_web_page_preview": "true",
-                                   "reply_markup": json.dumps(keyboard(buttons + share_button()))})
-            old["time"] = now
-            return
+            tg("deleteMessage", {"chat_id": old["channel"], "message_id": old["id"]})
         except RuntimeError as e:
-            if "not modified" in str(e):
-                return
-            if "not found" not in str(e):
-                raise
-    sent = send(text, buttons=buttons, disable_notification="true")
-    state["board"] = {"id": sent["result"]["message_id"], "time": now, "channel": channel}
-    try:
-        tg("pinChatMessage", {"chat_id": channel, "message_id": state["board"]["id"],
-                              "disable_notification": "true"})
-    except RuntimeError as e:
-        print("Pin failed:", e)
+            print("Delete the old board yourself:", e)
 
 # ---------------- Fear and Greed (once a day) ----------------
 def fear_greed():
@@ -1314,7 +1335,8 @@ def main():
             state.update(json.load(f))
     test = os.environ.get("TEST") == "true"
     report, failed = [], []
-    for job in (approvals, coins, dex, whales, coin_whales, network, news, media, world, releases, movers, defi, gifts, nfts, follow_up, board, fear_greed, trending):
+    for job in (approvals, coins, dex, whales, coin_whales, network, news, media, world, releases, movers, defi, gifts, nfts, follow_up, fear_greed, trending,
+                watch_coins, username_sales, remove_board):
         try:
             note_ = job()
             report.append(f"✅ {job.__name__}" + (f" ({note_})" if note_ else ""))
