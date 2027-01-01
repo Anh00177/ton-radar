@@ -162,10 +162,13 @@ def add_share(result, buttons, text):
         short_text = short_text[:299].rsplit("\n", 1)[0] + "\u2026"
     link = "https://t.me/share/url?" + urllib.parse.urlencode(
         {"url": f"https://t.me/{channel[1:]}/{mid}", "text": short_text}, quote_via=urllib.parse.quote)
+    news = re.search(r"Official channel|Media report|World news|announcement|Official GitHub", plain)
+    label = "\U0001f4e4 Share this news" if news else "\U0001f680 Share this alert"
+    rows_ = keyboard(buttons or [])
+    rows_["inline_keyboard"].append([{"text": label, "url": link}])     # its own full-width row
     try:
         tg("editMessageReplyMarkup", {"chat_id": channel, "message_id": mid,
-                                      "reply_markup": json.dumps(keyboard(list(buttons or []) +
-                                                                          [("\u2197\ufe0f Share", link)]))})
+                                      "reply_markup": json.dumps(rows_)})
     except RuntimeError as e:
         print("Share button not added:", e)
 
