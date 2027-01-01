@@ -1,4 +1,5 @@
 import base64, csv, html, io, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 # ================= SETTINGS (you can change these) =================
@@ -30,6 +31,22 @@ PROJECTS = {"toncoin": "Gram / TON", "tonblockchain": "TON Blockchain", "dedust"
 NEWS_WORDS = r"\b(TON|Toncoin|Gram|GRAM|Stars|gifts?|stickers?|NFTs?|wallet|crypto|blockchain)\b"
 LISTING_WORDS = r"\b(TON|Toncoin|GRAM|Gram|DOGS|CATI|HMSTR|Notcoin)\b"
 STATE = "state.json"
+MOVERS_MIN = 5             # daily top movers: smallest 24h % to include (0 posts = none moved)
+RELEASE_REPOS = ["ton-blockchain/ton", "ton-org/blueprint"]
+MEDIA_FEEDS = {"Cointelegraph": "https://cointelegraph.com/rss",
+               "CoinDesk": "https://www.coindesk.com/arc/outboundfeeds/rss/",
+               "Decrypt": "https://decrypt.co/feed",
+               "The Block": "https://www.theblock.co/rss.xml"}
+MEDIA_WORDS = r"\b(Toncoin|TON|Gram|Telegram|The Open Network)\b"
+WORLD_PER_DAY = 3          # big world events, at most this many drafts a day
+WORLD_FEEDS = {"BBC World": "https://feeds.bbci.co.uk/news/world/rss.xml",
+               "BBC Business": "https://feeds.bbci.co.uk/news/business/rss.xml",
+               "US Federal Reserve": "https://www.federalreserve.gov/feeds/press_monetary.xml"}
+# only events that often move markets
+WORLD_WORDS = (r"\b(war|invasion|invades?|ceasefire|sanctions|tariffs|interest rates?|rate (cut|hike)s?|"
+               r"FOMC|inflation|recession|market crash|stocks (plunge|crash|surge)|bank collapse|"
+               r"crypto|bitcoin|stablecoins?)\b")
+ASSETS_URL = "https://raw.githubusercontent.com/tonkeeper/ton-assets/main/jettons.json"
 # ===================================================================
 
 CG = "https://api.coingecko.com/api/v3"
@@ -161,7 +178,8 @@ def post(text, photo=None, buttons=None, quiet=False):
     if posted >= MAX_PER_RUN or state["day_count"] >= MAX_PER_DAY:
         return False
     extra = {"disable_notification": "true"} if quiet else {}
-    send(text, photo=photo, buttons=buttons, **extra)
+    stamp = f"\n🕒 {datetime.now(timezone.utc):%d %b %H:%M} UTC"
+    send(text + stamp, photo=photo, buttons=buttons, **extra)
     posted += 1
     state["day_count"] += 1
     time.sleep(3)
@@ -185,6 +203,19 @@ def draft(text, links=None):
     time.sleep(1)
     return True
 
+def delete_post(link, reply_to):
+    """/delete https://t.me/yourchannel/12 removes a wrong post."""
+    found = re.fullmatch(r"https://t\.me/(\w+)/(\d+)", link)
+    channel = os.environ["CHANNEL"]
+    if not found or "@" + found.group(1).lower() != channel.lower():
+        send(esc(f"Send it like this: /delete https://t.me/{channel.lstrip('@')}/12"), chat=reply_to)
+        return
+    try:
+        tg("deleteMessage", {"chat_id": channel, "message_id": found.group(2)})
+        send("🗑 Deleted", chat=reply_to)
+    except RuntimeError as e:
+        send(esc(f"Could not delete: {e}"[:300]), chat=reply_to)
+
 def approvals():
     """Read your button presses, and answer /start with your ID."""
     updates = tg("getUpdates", {"offset": state.get("offset", 0)}).get("result", [])
@@ -193,6 +224,9 @@ def approvals():
         message = u.get("message") or {}
         if message.get("text", "").startswith("/start"):
             send(f"Your OWNER_ID is: {message['from']['id']}", chat=message["chat"]["id"])
+        words = message.get("text", "").split()
+        if words[:1] == ["/delete"] and str(message["from"]["id"]) == OWNER:
+            delete_post(words[1] if len(words) > 1 else "", message["chat"]["id"])
         click = u.get("callback_query")
         if not click or str(click["from"]["id"]) != OWNER:
             continue
@@ -277,6 +311,9 @@ def coins():
         if cid == "the-open-network":
             state["gram_price"] = price
             round_levels(price, chart)
+        day_change = c.get("price_change_percentage_24h")
+        if day_change is not None and cid != "the-open-network":
+            state.setdefault("moves", {})[sym] = [day_change, now, page]
         # new all-time high in the last hour
         when = c.get("ath_date")
         if when and now - datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp() < 3600:
@@ -316,6 +353,26 @@ def round_levels(price, chart):
         state["level_time"] = now
 
 # ---------------- Token safety check ----------------
+def raw_address(address):
+    """EQ... style address to the 0:abc... style."""
+    if ":" in address:
+        return address.lower()
+    data = base64.urlsafe_b64decode(address + "=" * (-len(address) % 4))
+    chain = int.from_bytes(data[1:2], "big", signed=True)
+    return f"{chain}:{data[2:34].hex()}"
+
+listed_cache = []
+
+def listed(contract):
+    try:
+        if not listed_cache:
+            listed_cache.append({a["address"].lower() for a in get(ASSETS_URL)})
+        yes = raw_address(contract) in listed_cache[0]
+        return "In Tonkeeper's TON Assets list: " + ("Yes ✅" if yes else "No ⚠️")
+    except Exception as e:
+        print("Asset list failed:", e)
+        return ""
+
 def safety(contract):
     """Facts from the blockchain. It cannot prove that a coin is safe."""
     try:
@@ -335,7 +392,8 @@ def safety(contract):
         return ("🛡 <b>Token check</b>\n"
                 f"Holders: {holders}\n"
                 f"Can more coins be created: {mint}\n"
-                f"Top 10 holders own: {share} (may include DEX pools)")
+                f"Top 10 holders own: {share} (may include DEX pools)"
+                + ("\n" + extra if (extra := listed(contract)) else ""))
     except Exception as e:
         print("Token check failed:", e)
         return "🛡 Token check not available"
@@ -541,7 +599,7 @@ def whales():
                         f"From: {who(m.get('source'))}",
                         f"To: {who(m.get('destination'))}",
                         "ℹ️ Money moved between wallets. This alone does not mean buying or selling.",
-                        f"Tx hash: <code>{tx}</code>", tags("whale")),
+                        "⛓ Seen on the blockchain", f"Tx hash: <code>{tx}</code>", tags("whale")),
                 buttons=[("🔍 View transaction", f"https://tonviewer.com/transaction/{tx}")]):
             done.append(m["hash"])
     state["whale_time"], state["whale_ids"] = int(now) - 60, done[-200:]
@@ -596,7 +654,8 @@ def coin_whales():
                         f"From: {who(t.get('source'), book)}",
                         f"To: {who(t.get('destination'), book)}",
                         "ℹ️ Coins moved between wallets. This alone does not mean buying or selling.",
-                        f"Tx hash: <code>{tx}</code>", tags(coin["sym"], "whale")),
+                        "⛓ Seen on the blockchain", f"Tx hash: <code>{tx}</code>",
+                        tags(coin["sym"], "whale")),
                 buttons=[("🔍 View transaction", f"https://tonviewer.com/transaction/{tx}")]):
             done.append(t["transaction_hash"])
     state["jw_time"], state["jw_ids"] = int(now) - 60, done[-200:]
@@ -645,11 +704,99 @@ def news():
                     continue
                 headline = plain.split("\n")[0][:200]
                 head = "🏦🎉 Listing" if listing else f"{news_mood(plain)} {PROJECTS.get(channel, 'News')}"
-                draft(message(head, esc(headline)),
+                official = "🗞 Exchange announcement" if listing else "✅ Official channel"
+                draft(message(head, esc(headline), official),
                       [("📰 Read source", f"https://t.me/{channel}/{n}")])
         last[channel] = max(newest, last.get(channel, 0))
     if errors:
         raise RuntimeError("; ".join(errors))
+
+# ---------------- Media and developer news (needs your approval) ----------------
+def feed_items(url):
+    """Newest (id, title, link) entries of an RSS or Atom feed."""
+    root = ET.fromstring(fetch(url))
+    atom = "{http://www.w3.org/2005/Atom}"
+    items = []
+    for item in root.iter("item"):
+        link = (item.findtext("link") or "").strip()
+        title = (item.findtext("title") or "").strip()
+        items.append((link, title, link))
+    for entry in root.iter(atom + "entry"):
+        tag = entry.find(atom + "link")
+        link = tag.get("href") if tag is not None else ""
+        items.append((entry.findtext(atom + "id") or link, (entry.findtext(atom + "title") or "").strip(), link))
+    return [i for i in items if i[1] and i[2].startswith("https://")]
+
+def watch_feeds(key, feeds, wanted, build):
+    """Draft new entries. The first visit only remembers what is already there."""
+    seen = state.setdefault(key, {})
+    down, drafts = [], 0
+    for name, url in feeds.items():
+        try:
+            items = feed_items(url)
+        except Exception as e:
+            print(name, "feed failed:", e)
+            down.append(name)
+            continue
+        first = name not in seen
+        old = seen.get(name, [])
+        for ident, title, link in items[:20]:
+            if not first and ident not in old and wanted(title):
+                if drafts >= 3:
+                    continue              # keep it for the next run
+                draft(build(name, title), [("📰 Read source", link)])
+                drafts += 1
+            if ident not in old:
+                old = old + [ident]
+        seen[name] = old[-100:]
+    return f"unreachable: {', '.join(down)}" if down else None
+
+def media():
+    if not OWNER:
+        return
+    return watch_feeds("media", MEDIA_FEEDS, lambda t: re.search(MEDIA_WORDS, t),
+                       lambda name, title: message(f"{news_mood(title)} {name}", esc(title[:200]),
+                                                   "🗞 Media report, not official"))
+
+def world():
+    """A few big world events that may affect crypto. You approve each one."""
+    if not OWNER:
+        return
+    today = f"{datetime.now(timezone.utc):%Y-%m-%d}"
+    count = state.get("world_count", {})
+    if count.get("day") != today:
+        count = state["world_count"] = {"day": today, "n": 0}
+
+    def wanted(title):
+        return count["n"] < WORLD_PER_DAY and re.search(WORLD_WORDS, title, re.I)
+
+    def build(name, title):
+        count["n"] += 1
+        return message(f"🌍 World news · {name}", esc(title[:200]), "⚠️ May affect crypto markets")
+
+    return watch_feeds("world", WORLD_FEEDS, wanted, build)
+
+def releases():
+    if not OWNER:
+        return
+    feeds = {repo: f"https://github.com/{repo}/releases.atom" for repo in RELEASE_REPOS}
+    return watch_feeds("releases", feeds, lambda t: True,
+                       lambda repo, title: message("🛠 New TON software release",
+                                                   esc(f"{repo}: {title[:150]}"), "✅ Official GitHub"))
+
+def movers():
+    """Once a day: the biggest 24h gainers and losers among tracked coins."""
+    if now - state.get("movers_time", 0) < 86400:
+        return
+    fresh = [(v[0], sym, v[2]) for sym, v in state.get("moves", {}).items() if now - v[1] < 3600]
+    if not fresh:
+        return
+    up = sorted([m for m in fresh if m[0] >= MOVERS_MIN], reverse=True)[:3]
+    down = sorted([m for m in fresh if m[0] <= -MOVERS_MIN])[:3]
+    rows_ = [f'{mood(c)} <a href="{link}">${esc(sym)}</a> <b>{c:+.1f}%</b>' for c, sym, link in up + down]
+    if rows_ and not post(message("🏁 Top movers · 24h", *rows_, tags("movers"), source="cg"), quiet=True):
+        return
+    state["movers_time"] = now
 
 # ---------------- DeFi and gifts (once a day) ----------------
 def defi():
@@ -741,7 +888,7 @@ def main():
             state.update(json.load(f))
     test = os.environ.get("TEST") == "true"
     report, failed = [], []
-    for job in (approvals, coins, dex, whales, coin_whales, network, news, defi, gifts, nfts, follow_up):
+    for job in (approvals, coins, dex, whales, coin_whales, network, news, media, world, releases, movers, defi, gifts, nfts, follow_up):
         try:
             note_ = job()
             report.append(f"✅ {job.__name__}" + (f" ({note_})" if note_ else ""))
