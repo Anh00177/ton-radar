@@ -3,13 +3,18 @@ on:
   schedule:
     - cron: "3-59/10 * * * *"
   workflow_dispatch:
+    inputs:
+      test:
+        description: "Send a check message"
+        type: boolean
+        default: true
 permissions:
   contents: write
 concurrency: radar
 jobs:
   alerts:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - run: pip install pillow==11.3.0
@@ -21,7 +26,7 @@ jobs:
           TONCENTER_KEY: ${{ secrets.TONCENTER_KEY }}
           OWNER_ID: ${{ secrets.OWNER_ID }}
           CHANNEL: ${{ secrets.TEST_CHANNEL }}
-          TEST: ${{ github.event_name == 'workflow_dispatch' }}
+          TEST: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
       - if: always()
         run: |
           [ -f state.json ] || exit 0
