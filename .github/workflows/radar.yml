@@ -25,6 +25,7 @@ jobs:
           CG_KEY: ${{ secrets.CG_KEY }}
           TONCENTER_KEY: ${{ secrets.TONCENTER_KEY }}
           OWNER_ID: ${{ secrets.OWNER_ID }}
+          TONAPI_KEY: ${{ secrets.TONAPI_KEY }}
           CHANNEL: ${{ secrets.TEST_CHANNEL }}
           TEST: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
       - if: always()
